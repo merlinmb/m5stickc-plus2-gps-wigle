@@ -1,0 +1,32 @@
+#pragma once
+
+// Copy this file to include/config.h and fill in your values.
+#define HOME_AP_SSID "your-home-ssid"
+#define HOME_AP_PASSWORD "change-me"
+
+// Wigle uses the base64 value of "apiName:apiToken".
+#define WIGLE_BASIC_TOKEN ""
+
+// Set these to your receiver endpoint. Leave empty to disable GPS uploads.
+// GPS_API_FORMAT may be "owntracks" or "json".
+#define GPS_API_URL ""
+#define GPS_API_FORMAT "owntracks"
+#define GPS_API_BEARER_TOKEN ""
+
+// Startup palette: 0 = Cyber, 1 = Amber, 2 = Matrix.
+#define UI_THEME 0
+#define DISPLAY_IDLE_TIMEOUT_SECONDS 30UL
+
+// Logging and upload behavior.
+#define GPS_LOG_INTERVAL_SECONDS 10UL
+#define WIFI_SCAN_INTERVAL_SECONDS 15UL
+#define HOME_CONNECT_TIMEOUT_SECONDS 12UL
+#define UPLOAD_RETRY_SECONDS 60UL
+
+// M5Stack GPS Module v1.1 on the M5StickC Plus2 Grove connector.
+#define GPS_RX_PIN 33
+#define GPS_TX_PIN 32
+#define GPS_BAUD 9600
+
+// Optional fixed BSSID filter. Leave empty to identify home by SSID only.
+#define HOME_AP_BSSID ""
