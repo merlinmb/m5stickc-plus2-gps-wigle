@@ -6,7 +6,11 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
+#include <WebServer.h>
 #include <esp_wifi.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
 #include <time.h>
 #include <vector>
 #include "config.h"
@@ -17,7 +21,8 @@ constexpr char kGpsPath[] = "/gps.jsonl";
 constexpr char kWigleHost[] = "api.wigle.net";
 constexpr char kWigleUploadPath[] = "/api/v2/file/upload";
 constexpr uint8_t kMenuItemCount = 5;
-constexpr uint32_t kDisplayIdleTimeoutMs = DISPLAY_IDLE_TIMEOUT_SECONDS * 1000UL;
+constexpr uint8_t kMaxExcludedSsids = 32;
+constexpr uint32_t kMaxSettingSeconds = 3600;
 
 #if UI_THEME < 0 || UI_THEME > 2
 #error UI_THEME must be 0 (Cyber), 1 (Amber), or 2 (Matrix)
@@ -41,9 +46,34 @@ constexpr UiTheme kUiThemes[] = {
 };
 constexpr size_t kUiThemeCount = sizeof(kUiThemes) / sizeof(kUiThemes[0]);
 
+struct RuntimeSettings {
+    String homeSsid = HOME_AP_SSID;
+    String homePassword = HOME_AP_PASSWORD;
+    String homeBssid = HOME_AP_BSSID;
+    String wigleToken = WIGLE_BASIC_TOKEN;
+    String gpsApiUrl = GPS_API_URL;
+    String gpsApiFormat = GPS_API_FORMAT;
+    String gpsApiBearerToken = GPS_API_BEARER_TOKEN;
+    uint32_t gpsLogIntervalSeconds = GPS_LOG_INTERVAL_SECONDS;
+    uint32_t wifiScanIntervalSeconds = WIFI_SCAN_INTERVAL_SECONDS;
+    uint32_t homeConnectTimeoutSeconds = HOME_CONNECT_TIMEOUT_SECONDS;
+    uint32_t uploadRetrySeconds = UPLOAD_RETRY_SECONDS;
+    uint32_t displayIdleTimeoutSeconds = DISPLAY_IDLE_TIMEOUT_SECONDS;
+    uint8_t theme = UI_THEME;
+    std::vector<String> excludedSsids;
+};
+
+RuntimeSettings settings;
+Preferences preferences;
+WebServer webServer(80);
+bool preferencesReady = false;
+bool webServerRunning = false;
+String webCsrfToken;
+
 HardwareSerial gpsSerial(2);
 TinyGPSPlus gps;
 uint32_t lastGpsLog = 0;
+uint32_t lastGpsClockSyncMs = 0;
 uint32_t lastWifiScan = 0;
 uint32_t lastUploadAttempt = 0;
 uint32_t gpsRecords = 0;
@@ -55,6 +85,11 @@ bool menuOpen = false;
 bool screenAwake = true;
 bool gpsNoFixTiming = false;
 bool ntpSyncStarted = false;
+bool gpsClockSyncAttempted = false;
+bool gpsClockTrusted = false;
+bool ntpClockTrusted = false;
+bool rtcVoltageLowAtBoot = false;
+volatile bool ntpSyncPending = false;
 uint8_t displayBrightness = 0;
 uint8_t currentTheme = UI_THEME;
 uint8_t menuSelection = 0;
@@ -74,27 +109,69 @@ String renderedMenuText[kMenuItemCount];
 bool renderedMenuSelected[kMenuItemCount] = {};
 bool renderedMenuValid[kMenuItemCount] = {};
 
-bool readUtcTime(struct tm &utc) {
+void onNtpTimeSync(struct timeval *timeValue) {
+    (void)timeValue;
+    ntpSyncPending = true;
+}
+
+bool isValidCalendarDate(int year, int month, int day) {
+    if (year < 2020 || year > 2099 || month < 1 || month > 12) return false;
+    const bool leapYear = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const int daysInMonth[] = {
+        31, leapYear ? 29 : 28, 31, 30, 31, 30,
+        31, 31, 30, 31, 30, 31
+    };
+    return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+bool readGpsUtcTime(struct tm &utc) {
     if (gps.date.isValid() && gps.time.isValid() &&
-        gps.date.age() < 10000 && gps.time.age() < 10000) {
+        gps.date.age() < 10000 && gps.time.age() < 10000 &&
+        isValidCalendarDate(gps.date.year(), gps.date.month(), gps.date.day())) {
+        utc = {};
         utc.tm_year = gps.date.year() - 1900;
         utc.tm_mon = gps.date.month() - 1;
         utc.tm_mday = gps.date.day();
         utc.tm_hour = gps.time.hour();
         utc.tm_min = gps.time.minute();
         utc.tm_sec = gps.time.second();
+        utc.tm_wday = -1;
         utc.tm_isdst = 0;
         return true;
     }
-
-    const time_t now = time(nullptr);
-    if (now < 1577836800) return false;
-    return gmtime_r(&now, &utc) != nullptr;
+    return false;
 }
 
-uint32_t unixTime() {
-    struct tm utc;
-    if (!readUtcTime(utc)) return millis() / 1000;
+bool readRtcUtcTime(struct tm &utc) {
+    if (!M5.Rtc.isEnabled() || M5.Rtc.getVoltLow()) return false;
+    const m5::rtc_datetime_t dateTime = M5.Rtc.getDateTime();
+    const int year = dateTime.date.year;
+    const int month = dateTime.date.month;
+    const int day = dateTime.date.date;
+    if (!dateTime.isValid() || !isValidCalendarDate(year, month, day)) return false;
+
+    utc = {};
+    utc.tm_year = year - 1900;
+    utc.tm_mon = month - 1;
+    utc.tm_mday = day;
+    utc.tm_wday = dateTime.date.weekDay;
+    utc.tm_hour = dateTime.time.hours;
+    utc.tm_min = dateTime.time.minutes;
+    utc.tm_sec = dateTime.time.seconds;
+    utc.tm_isdst = 0;
+    return true;
+}
+
+bool readUtcTime(struct tm &utc) {
+    if (readGpsUtcTime(utc)) return true;
+    const time_t now = time(nullptr);
+    if (now >= 1577836800 &&
+        (!rtcVoltageLowAtBoot || gpsClockTrusted || ntpClockTrusted) &&
+        gmtime_r(&now, &utc) != nullptr) return true;
+    return readRtcUtcTime(utc);
+}
+
+uint32_t unixTimeFromUtc(const struct tm &utc) {
     int year = utc.tm_year + 1900;
     int month = utc.tm_mon + 1;
     if (month <= 2) {
@@ -105,6 +182,51 @@ uint32_t unixTime() {
                        + (153LL * (month - 3) + 2) / 5 + utc.tm_mday - 719469;
     return (uint32_t)(days * 86400LL + utc.tm_hour * 3600
                       + utc.tm_min * 60 + utc.tm_sec);
+}
+
+void syncClockFromGps() {
+    struct tm utc = {};
+    if (!readGpsUtcTime(utc)) return;
+
+    const uint32_t now = millis();
+    if (gpsClockSyncAttempted && now - lastGpsClockSyncMs < 60000) return;
+    gpsClockSyncAttempted = true;
+    lastGpsClockSyncMs = now;
+
+    struct timeval gpsTime = {};
+    gpsTime.tv_sec = (time_t)unixTimeFromUtc(utc);
+    if (settimeofday(&gpsTime, nullptr) != 0) {
+        Serial.println("GPS system clock sync failed");
+    } else {
+        gpsClockTrusted = true;
+    }
+    if (M5.Rtc.isEnabled() && !M5.Rtc.setDateTime(&utc)) {
+        Serial.println("GPS RTC sync failed");
+    }
+}
+
+void processNtpTimeSync() {
+    if (!ntpSyncPending) return;
+    ntpSyncPending = false;
+
+    const time_t now = time(nullptr);
+    struct tm utc = {};
+    if (now < 1577836800 || gmtime_r(&now, &utc) == nullptr ||
+        !isValidCalendarDate(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday)) {
+        Serial.println("NTP system clock sync invalid");
+        return;
+    }
+
+    ntpClockTrusted = true;
+    if (M5.Rtc.isEnabled() && !M5.Rtc.setDateTime(&utc)) {
+        Serial.println("NTP RTC sync failed");
+    }
+}
+
+uint32_t unixTime() {
+    struct tm utc;
+    if (!readUtcTime(utc)) return millis() / 1000;
+    return unixTimeFromUtc(utc);
 }
 
 String jsonEscape(const String &value) {
@@ -132,9 +254,10 @@ void updateGpsIdleTimer(uint32_t now) {
 }
 
 bool displayIdleTimedOut(uint32_t now) {
-    const bool wifiIdle = now - lastWifiRecordMs >= kDisplayIdleTimeoutMs;
+    const uint32_t idleTimeoutMs = settings.displayIdleTimeoutSeconds * 1000UL;
+    const bool wifiIdle = now - lastWifiRecordMs >= idleTimeoutMs;
     const bool gpsUnavailable = gpsNoFixTiming &&
-        now - gpsNoFixSince >= kDisplayIdleTimeoutMs;
+        now - gpsNoFixSince >= idleTimeoutMs;
     return wifiIdle || gpsUnavailable;
 }
 
@@ -144,11 +267,13 @@ void setDisplayAwake(bool awake, uint32_t now) {
     if (awake) {
         M5.Lcd.wakeup();
         M5.Lcd.setBrightness(displayBrightness);
+        Serial.println("Display awake");
         screenAwakeSince = now;
         renderedUiTheme = -1;
         renderedScreen = -1;
     } else {
         M5.Lcd.setBrightness(0);
+        Serial.println("Display idle");
     }
 }
 
@@ -169,7 +294,7 @@ String displayClock() {
 }
 
 String wigleAuthHeader() {
-    return String("Basic ") + WIGLE_BASIC_TOKEN;
+    return String("Basic ") + settings.wigleToken;
 }
 
 String authMode(wifi_auth_mode_t mode) {
@@ -187,9 +312,16 @@ String authMode(wifi_auth_mode_t mode) {
 }
 
 bool isHomeNetwork(int index) {
-    if (WiFi.SSID(index) != HOME_AP_SSID) return false;
-    if (String(HOME_AP_BSSID).length() == 0) return true;
-    return WiFi.BSSIDstr(index).equalsIgnoreCase(HOME_AP_BSSID);
+    if (WiFi.SSID(index) != settings.homeSsid) return false;
+    if (settings.homeBssid.length() == 0) return true;
+    return WiFi.BSSIDstr(index).equalsIgnoreCase(settings.homeBssid);
+}
+
+bool isExcludedSsid(const String &ssid) {
+    for (const String &excluded : settings.excludedSsids) {
+        if (ssid == excluded) return true;
+    }
+    return false;
 }
 
 void appendGpsRecord() {
@@ -233,12 +365,12 @@ void appendWifiRecords(int count) {
 
     const uint32_t recordsBefore = wifiRecords;
     for (int i = 0; i < count; ++i) {
-        // The home SSID/BSSID is explicitly excluded from the Wigle dataset.
-        if (isHomeNetwork(i)) continue;
+        const String ssid = WiFi.SSID(i);
+        if (isHomeNetwork(i) || isExcludedSsid(ssid)) continue;
         const int channel = WiFi.channel(i);
         const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
         file.printf("%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
-                    WiFi.BSSIDstr(i).c_str(), jsonEscape(WiFi.SSID(i)).c_str(),
+                    WiFi.BSSIDstr(i).c_str(), jsonEscape(ssid).c_str(),
                     authMode(WiFi.encryptionType(i)).c_str(), isoTime().c_str(),
                     channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
                     gps.location.lng(), gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
@@ -266,13 +398,14 @@ void scanNetworks() {
 }
 
 bool connectHome() {
-    if (String(HOME_AP_SSID).length() == 0) return false;
+    if (settings.homeSsid.length() == 0) return false;
     WiFi.mode(WIFI_STA);
-    WiFi.begin(HOME_AP_SSID, HOME_AP_PASSWORD);
-    const uint32_t deadline = millis() + HOME_CONNECT_TIMEOUT_SECONDS * 1000UL;
+    WiFi.begin(settings.homeSsid.c_str(), settings.homePassword.c_str());
+    const uint32_t deadline = millis() + settings.homeConnectTimeoutSeconds * 1000UL;
     while (WiFi.status() != WL_CONNECTED && millis() < deadline) delay(100);
     homeConnected = WiFi.status() == WL_CONNECTED;
     if (homeConnected && !ntpSyncStarted) {
+        sntp_set_time_sync_notification_cb(onNtpTimeSync);
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
         ntpSyncStarted = true;
     }
@@ -280,7 +413,7 @@ bool connectHome() {
 }
 
 bool uploadWigle() {
-    if (String(WIGLE_BASIC_TOKEN).length() == 0 || !LittleFS.exists(kWiglePath)) return true;
+    if (settings.wigleToken.length() == 0 || !LittleFS.exists(kWiglePath)) return true;
     File file = LittleFS.open(kWiglePath, FILE_READ);
     if (!file) return false;
 
@@ -312,13 +445,13 @@ bool uploadWigle() {
 }
 
 bool uploadGps() {
-    if (String(GPS_API_URL).length() == 0 || !LittleFS.exists(kGpsPath)) return true;
+    if (settings.gpsApiUrl.length() == 0 || !LittleFS.exists(kGpsPath)) return true;
     File file = LittleFS.open(kGpsPath, FILE_READ);
     if (!file) return false;
 
     String body;
     body.reserve(file.size() + 2);
-    if (String(GPS_API_FORMAT) == "json") {
+    if (settings.gpsApiFormat == "json") {
         body = "[";
         bool first = true;
         while (file.available()) {
@@ -338,10 +471,10 @@ bool uploadGps() {
     WiFiClientSecure secure;
     secure.setInsecure();
     HTTPClient http;
-    if (!http.begin(secure, GPS_API_URL)) return false;
-    http.addHeader("Content-Type", String(GPS_API_FORMAT) == "json" ? "application/json" : "application/jsonl");
-    if (String(GPS_API_BEARER_TOKEN).length() > 0)
-        http.addHeader("Authorization", String("Bearer ") + GPS_API_BEARER_TOKEN);
+    if (!http.begin(secure, settings.gpsApiUrl)) return false;
+    http.addHeader("Content-Type", settings.gpsApiFormat == "json" ? "application/json" : "application/jsonl");
+    if (settings.gpsApiBearerToken.length() > 0)
+        http.addHeader("Authorization", String("Bearer ") + settings.gpsApiBearerToken);
     const int code = http.POST(body);
     http.end();
     if (code < 200 || code >= 300) return false;
@@ -350,7 +483,7 @@ bool uploadGps() {
 }
 
 void uploadPending() {
-    if (!homeConnected || millis() - lastUploadAttempt < UPLOAD_RETRY_SECONDS * 1000UL) return;
+    if (!homeConnected || millis() - lastUploadAttempt < settings.uploadRetrySeconds * 1000UL) return;
     lastUploadAttempt = millis();
     const bool wigleOk = uploadWigle();
     const bool gpsOk = uploadGps();
@@ -405,8 +538,12 @@ void drawMainFrame(const UiTheme &theme) {
     M5.Lcd.setCursor(rightX + 8, 69);
     M5.Lcd.print("AP LOGS");
 
-    M5.Lcd.fillRoundRect(7, 102, M5.Lcd.width() - 14, 18, 4, theme.panel);
-    M5.Lcd.drawRoundRect(7, 102, M5.Lcd.width() - 14, 18, 4, theme.muted);
+    const int16_t statusBarHeight = 18;
+    const int16_t statusBarY = M5.Lcd.height() - statusBarHeight - 5;
+    M5.Lcd.fillRoundRect(7, statusBarY, M5.Lcd.width() - 14,
+                         statusBarHeight, 4, theme.panel);
+    M5.Lcd.drawRoundRect(7, statusBarY, M5.Lcd.width() - 14,
+                         statusBarHeight, 4, theme.muted);
 
     invalidateUiText();
     renderedScreen = 0;
@@ -457,6 +594,400 @@ void drawMenu(const UiTheme &theme) {
     }
 }
 
+String htmlEscape(const String &value) {
+    String escaped;
+    escaped.reserve(value.length() + 8);
+    for (size_t i = 0; i < value.length(); ++i) {
+        switch (value[i]) {
+            case '&': escaped += F("&amp;"); break;
+            case '<': escaped += F("&lt;"); break;
+            case '>': escaped += F("&gt;"); break;
+            case '"': escaped += F("&quot;"); break;
+            case '\'': escaped += F("&#39;"); break;
+            default: escaped += value[i]; break;
+        }
+    }
+    return escaped;
+}
+
+bool parseExcludedSsids(const String &input, std::vector<String> &result,
+                        String &error) {
+    result.clear();
+    size_t start = 0;
+    while (start <= input.length()) {
+        const int newline = input.indexOf('\n', start);
+        String ssid = newline < 0
+            ? input.substring(start)
+            : input.substring(start, static_cast<size_t>(newline));
+        if (ssid.endsWith("\r")) ssid.remove(ssid.length() - 1);
+        if (ssid.length() > 32) {
+            error = "AP names must be at most 32 characters.";
+            return false;
+        }
+        if (ssid.length() > 0) {
+            bool duplicate = false;
+            for (const String &existing : result) {
+                if (existing == ssid) duplicate = true;
+            }
+            if (!duplicate) {
+                if (result.size() >= kMaxExcludedSsids) {
+                    error = "The AP exclusion list is limited to 32 names.";
+                    return false;
+                }
+                result.push_back(ssid);
+            }
+        }
+        if (newline < 0) break;
+        start = static_cast<size_t>(newline) + 1;
+    }
+    return true;
+}
+
+String serializeExcludedSsids(const std::vector<String> &ssids) {
+    JsonDocument document;
+    JsonArray list = document.to<JsonArray>();
+    for (const String &ssid : ssids) list.add(ssid);
+    String serialized;
+    serializeJson(document, serialized);
+    return serialized;
+}
+
+uint32_t boundedSeconds(uint32_t value, uint32_t fallback) {
+    return value > 0 && value <= kMaxSettingSeconds ? value : fallback;
+}
+
+void loadRuntimeSettings() {
+    if (!preferences.begin("mcmd", false)) {
+        lastStatus = "Preferences unavailable";
+        Serial.println("Preferences initialization failed");
+        return;
+    }
+    preferencesReady = true;
+
+    settings.homeSsid = preferences.getString("home_ssid", HOME_AP_SSID);
+    settings.homePassword = preferences.getString("home_pass", HOME_AP_PASSWORD);
+    settings.homeBssid = preferences.getString("home_bssid", HOME_AP_BSSID);
+    settings.wigleToken = preferences.getString("wigle_token", WIGLE_BASIC_TOKEN);
+    settings.gpsApiUrl = preferences.getString("gps_url", GPS_API_URL);
+    settings.gpsApiFormat = preferences.getString("gps_format", GPS_API_FORMAT);
+    settings.gpsApiBearerToken = preferences.getString("gps_bearer", GPS_API_BEARER_TOKEN);
+    settings.gpsLogIntervalSeconds = boundedSeconds(
+        preferences.getUInt("gps_interval", GPS_LOG_INTERVAL_SECONDS),
+        GPS_LOG_INTERVAL_SECONDS);
+    settings.wifiScanIntervalSeconds = boundedSeconds(
+        preferences.getUInt("wifi_interval", WIFI_SCAN_INTERVAL_SECONDS),
+        WIFI_SCAN_INTERVAL_SECONDS);
+    settings.homeConnectTimeoutSeconds = boundedSeconds(
+        preferences.getUInt("home_timeout", HOME_CONNECT_TIMEOUT_SECONDS),
+        HOME_CONNECT_TIMEOUT_SECONDS);
+    settings.uploadRetrySeconds = boundedSeconds(
+        preferences.getUInt("upload_retry", UPLOAD_RETRY_SECONDS),
+        UPLOAD_RETRY_SECONDS);
+    settings.displayIdleTimeoutSeconds = boundedSeconds(
+        preferences.getUInt("idle_timeout", DISPLAY_IDLE_TIMEOUT_SECONDS),
+        DISPLAY_IDLE_TIMEOUT_SECONDS);
+    const uint32_t storedTheme = preferences.getUInt("theme", UI_THEME);
+    settings.theme = storedTheme < kUiThemeCount ? storedTheme : UI_THEME;
+    currentTheme = settings.theme;
+
+    const String storedSsids = preferences.getString("exclude_ssids", "[]");
+    JsonDocument document;
+    const DeserializationError error = deserializeJson(document, storedSsids);
+    if (error || !document.is<JsonArray>()) {
+        lastStatus = "Saved AP exclusion list is invalid";
+        Serial.printf("Could not load AP exclusion list: %s\n",
+                      error ? error.c_str() : "expected JSON array");
+        return;
+    }
+    for (JsonVariantConst item : document.as<JsonArrayConst>()) {
+        if (!item.is<const char *>()) continue;
+        const String ssid = item.as<const char *>();
+        if (ssid.length() <= 32 && !isExcludedSsid(ssid) &&
+            settings.excludedSsids.size() < kMaxExcludedSsids) {
+            settings.excludedSsids.push_back(ssid);
+        }
+    }
+}
+
+bool saveRuntimeSettings(const RuntimeSettings &candidate) {
+    if (!preferencesReady) return false;
+
+    const auto putString = [](const char *key, const String &value) {
+        const String missing = "__mcmd_missing__";
+        const size_t written = preferences.putString(key, value);
+        if (value.length() > 0 && written == 0) return false;
+        return preferences.getString(key, missing) == value;
+    };
+    bool saved = true;
+    saved &= putString("home_ssid", candidate.homeSsid);
+    saved &= putString("home_pass", candidate.homePassword);
+    saved &= putString("home_bssid", candidate.homeBssid);
+    saved &= putString("wigle_token", candidate.wigleToken);
+    saved &= putString("gps_url", candidate.gpsApiUrl);
+    saved &= putString("gps_format", candidate.gpsApiFormat);
+    saved &= putString("gps_bearer", candidate.gpsApiBearerToken);
+    saved &= preferences.putUInt("gps_interval", candidate.gpsLogIntervalSeconds) > 0;
+    saved &= preferences.putUInt("wifi_interval", candidate.wifiScanIntervalSeconds) > 0;
+    saved &= preferences.putUInt("home_timeout", candidate.homeConnectTimeoutSeconds) > 0;
+    saved &= preferences.putUInt("upload_retry", candidate.uploadRetrySeconds) > 0;
+    saved &= preferences.putUInt("idle_timeout", candidate.displayIdleTimeoutSeconds) > 0;
+    saved &= preferences.putUInt("theme", candidate.theme) > 0;
+    saved &= preferences.putString("exclude_ssids",
+                                   serializeExcludedSsids(candidate.excludedSsids)) > 0;
+    return saved;
+}
+
+String formatUptime() {
+    uint32_t seconds = millis() / 1000UL;
+    const uint32_t days = seconds / 86400UL;
+    seconds %= 86400UL;
+    const uint32_t hours = seconds / 3600UL;
+    seconds %= 3600UL;
+    const uint32_t minutes = seconds / 60UL;
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%lu d %02lu:%02lu",
+             static_cast<unsigned long>(days),
+             static_cast<unsigned long>(hours),
+             static_cast<unsigned long>(minutes));
+    return String(buffer);
+}
+
+void sendDashboard() {
+    static const char dashboard[] PROGMEM = R"MCMD(
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>MCMD Bruce</title>
+<style>
+:root{color-scheme:dark;--bg:#090e18;--panel:#111a29;--line:#25354c;--muted:#91a4bc;--text:#eaf2ff;--cyan:#51e2d0;--blue:#69a8ff;--green:#73e0a1;--red:#ff8c8c}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 85% 0%,#17354b 0,transparent 36%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+.wrap{width:min(1080px,100% - 32px);margin:32px auto 48px}.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:24px}
+.brand{display:flex;align-items:center;gap:14px}.logo{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(135deg,var(--cyan),var(--blue));color:#08121b;font-weight:900;letter-spacing:-1px}
+h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.7px;margin:0}.sub,.hint{color:var(--muted);font-size:13px}.online{border:1px solid #285949;background:#10271f;color:var(--green);padding:7px 12px;border-radius:99px;font-size:12px;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0 24px}.card,.section{background:linear-gradient(145deg,#141f31,var(--panel));border:1px solid var(--line);border-radius:16px}
+.card{padding:16px;min-height:108px}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:1px}.value{font-size:21px;font-weight:700;overflow-wrap:anywhere;margin-top:8px}.value.small{font-size:16px}
+.section{padding:22px;margin-top:16px}.section h2{font-size:17px;margin:0 0 16px}.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+label{display:block;color:#cad7e8;font-size:13px}input,select,textarea{width:100%;margin-top:6px;border:1px solid #344760;border-radius:9px;background:#0b1320;color:var(--text);padding:10px 11px;font:inherit;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px #51e2d022}textarea{resize:vertical;min-height:116px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.hint{margin-top:5px}.secret{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:12px;color:var(--muted)}.secret input{width:auto;margin:0}
+.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:20px}.button{border:0;border-radius:10px;background:linear-gradient(110deg,var(--cyan),var(--blue));color:#06121b;font-weight:800;padding:12px 18px;font:inherit;cursor:pointer}
+.foot{color:var(--muted);font-size:12px;margin-top:16px}.foot strong{color:#d6e5f8}
+@media(max-width:720px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.wrap{margin-top:20px}}
+@media(max-width:500px){.grid,.fields{grid-template-columns:1fr}.top{align-items:flex-start}.online{font-size:11px}}
+</style></head><body><main class="wrap">
+<header class="top"><div class="brand"><div class="logo">MB</div><div><h1>MCMD Bruce</h1><div class="sub">GPS &amp; Wi-Fi field console</div></div></div><div id="statsStatus" class="online">● HOME NETWORK</div></header>
+<section class="grid">
+<article class="card"><div class="label">GPS status</div><div id="gpsFix" class="value">{{GPS_FIX}}</div><div class="hint"><span id="satellites">{{SATELLITES}}</span> satellites · {{CLOCK}}</div></article>
+<article class="card"><div class="label">Wi-Fi records</div><div id="wifiRecords" class="value">{{WIFI_RECORDS}}</div><div class="hint">Since boot</div></article>
+<article class="card"><div class="label">GPS records</div><div id="gpsRecords" class="value">{{GPS_RECORDS}}</div><div class="hint">Since boot</div></article>
+<article class="card"><div class="label">Most recent AP</div><div id="lastAp" class="value small">{{LAST_AP}}</div><div class="hint">Scanned name</div></article>
+<article class="card"><div class="label">Device address</div><div id="ipAddress" class="value small">{{IP_ADDRESS}}</div><div class="hint">Local network only</div></article>
+<article class="card"><div class="label">Uptime</div><div id="uptime" class="value small">{{UPTIME}}</div><div class="hint">Device runtime</div></article>
+</section>
+<form method="post" action="/save">
+<input type="hidden" name="csrf" value="{{CSRF}}">
+<section class="section"><h2>Home network</h2><div class="fields">
+<label>Home AP name<input name="home_ssid" maxlength="32" required value="{{HOME_SSID}}"></label>
+<label>Home AP password<input name="home_pass" type="password" maxlength="63" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
+<label class="secret"><input type="checkbox" name="clear_home_pass" value="1"> Clear saved home password</label>
+<label>Optional AP BSSID<input name="home_bssid" maxlength="17" value="{{HOME_BSSID}}" placeholder="00:11:22:33:44:55"></label>
+</div></section>
+<section class="section"><h2>Upload destinations</h2><div class="fields">
+<label>WiGLE basic token<input name="wigle_token" type="password" maxlength="512" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
+<label class="secret"><input type="checkbox" name="clear_wigle_token" value="1"> Clear saved WiGLE token</label>
+<label>GPS endpoint URL<input name="gps_url" maxlength="512" value="{{GPS_URL}}" placeholder="Empty disables GPS uploads"></label>
+<label>GPS payload format<select name="gps_format"><option value="owntracks" {{FMT_OWNTRACKS}}>OwnTracks JSON Lines</option><option value="json" {{FMT_JSON}}>JSON array</option></select></label>
+<label>GPS bearer token<input name="gps_bearer" type="password" maxlength="512" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
+<label class="secret"><input type="checkbox" name="clear_gps_bearer" value="1"> Clear saved bearer token</label>
+</div></section>
+<section class="section"><h2>Device behavior</h2><div class="fields">
+<label>GPS log interval (seconds)<input name="gps_interval" type="number" min="1" max="3600" required value="{{GPS_INTERVAL}}"></label>
+<label>Wi-Fi scan interval (seconds)<input name="wifi_interval" type="number" min="1" max="3600" required value="{{WIFI_INTERVAL}}"></label>
+<label>Upload retry interval (seconds)<input name="upload_retry" type="number" min="1" max="3600" required value="{{UPLOAD_RETRY}}"></label>
+<label>Home connect timeout (seconds)<input name="home_timeout" type="number" min="1" max="3600" required value="{{HOME_TIMEOUT}}"></label>
+<label>Display idle timeout (seconds)<input name="idle_timeout" type="number" min="1" max="3600" required value="{{IDLE_TIMEOUT}}"></label>
+<label>Startup theme<select name="theme"><option value="0" {{THEME_0}}>Cyber</option><option value="1" {{THEME_1}}>Amber</option><option value="2" {{THEME_2}}>Matrix</option></select></label>
+</div></section>
+<section class="section"><h2>AP names to never log</h2>
+<label>One exact SSID per line<textarea name="exclude_ssids" maxlength="1200" placeholder="Guest Wi-Fi&#10;Private network">{{EXCLUDED_SSIDS}}</textarea></label>
+<div class="hint">Matching is case-sensitive. Up to 32 names; excluded APs are omitted from the WiGLE log.</div></section>
+<div class="actions"><button class="button" type="submit">Save settings &amp; restart</button><span class="hint">Configuration is stored on the device.</span></div>
+</form>
+<p class="foot"><strong>Network access:</strong> No login is required. Anyone on the home LAN can view stats and change settings. HTTP is unencrypted; do not expose port 80 to the internet.</p>
+</main><script>
+async function refreshStats(){try{const r=await fetch('/api/stats',{cache:'no-store'});if(!r.ok)throw new Error('stats request failed');const s=await r.json();document.getElementById('gpsFix').textContent=s.gps_fix?'FIX':'NO FIX';document.getElementById('satellites').textContent=s.satellites;document.getElementById('wifiRecords').textContent=s.wifi_records;document.getElementById('gpsRecords').textContent=s.gps_records;document.getElementById('lastAp').textContent=s.last_ap||'-';document.getElementById('ipAddress').textContent=s.ip;document.getElementById('uptime').textContent=s.uptime;document.getElementById('statsStatus').textContent='● LIVE';}catch(e){document.getElementById('statsStatus').textContent='● STATS OFFLINE';}}
+setInterval(refreshStats,5000);
+</script></body></html>
+)MCMD";
+
+    String page = FPSTR(dashboard);
+    page.replace("{{GPS_FIX}}", hasValidFix() ? "FIX" : "NO FIX");
+    page.replace("{{SATELLITES}}",
+                 String(gps.satellites.isValid() ? gps.satellites.value() : 0));
+    page.replace("{{CLOCK}}", htmlEscape(displayClock()));
+    page.replace("{{WIFI_RECORDS}}", String(static_cast<unsigned long>(wifiRecords)));
+    page.replace("{{GPS_RECORDS}}", String(static_cast<unsigned long>(gpsRecords)));
+    page.replace("{{LAST_AP}}", htmlEscape(lastWifiName));
+    page.replace("{{IP_ADDRESS}}", WiFi.localIP().toString());
+    page.replace("{{UPTIME}}", formatUptime());
+    page.replace("{{CSRF}}", webCsrfToken);
+    page.replace("{{HOME_SSID}}", htmlEscape(settings.homeSsid));
+    page.replace("{{HOME_BSSID}}", htmlEscape(settings.homeBssid));
+    page.replace("{{GPS_URL}}", htmlEscape(settings.gpsApiUrl));
+    page.replace("{{GPS_INTERVAL}}", String(settings.gpsLogIntervalSeconds));
+    page.replace("{{WIFI_INTERVAL}}", String(settings.wifiScanIntervalSeconds));
+    page.replace("{{UPLOAD_RETRY}}", String(settings.uploadRetrySeconds));
+    page.replace("{{HOME_TIMEOUT}}", String(settings.homeConnectTimeoutSeconds));
+    page.replace("{{IDLE_TIMEOUT}}", String(settings.displayIdleTimeoutSeconds));
+    page.replace("{{FMT_OWNTRACKS}}", settings.gpsApiFormat == "owntracks" ? "selected" : "");
+    page.replace("{{FMT_JSON}}", settings.gpsApiFormat == "json" ? "selected" : "");
+    page.replace("{{THEME_0}}", currentTheme == 0 ? "selected" : "");
+    page.replace("{{THEME_1}}", currentTheme == 1 ? "selected" : "");
+    page.replace("{{THEME_2}}", currentTheme == 2 ? "selected" : "");
+    page.replace("{{EXCLUDED_SSIDS}}", [&]() {
+        String list;
+        for (const String &ssid : settings.excludedSsids) {
+            if (list.length() > 0) list += '\n';
+            list += htmlEscape(ssid);
+        }
+        return list;
+    }());
+
+    webServer.sendHeader("Cache-Control", "no-store");
+    webServer.send(200, "text/html; charset=utf-8", page);
+}
+
+bool readSecondsArgument(const char *name, uint32_t &value) {
+    if (!webServer.hasArg(name)) return false;
+    const String text = webServer.arg(name);
+    if (text.length() == 0) return false;
+    for (size_t i = 0; i < text.length(); ++i) {
+        if (text[i] < '0' || text[i] > '9') return false;
+    }
+    const long parsed = text.toInt();
+    if (parsed < 1 || parsed > kMaxSettingSeconds) return false;
+    value = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+void sendSettingsError(const String &message) {
+    webServer.send(400, "text/plain; charset=utf-8", message);
+}
+
+void handleSaveSettings() {
+    if (!webServer.hasArg("csrf") || webServer.arg("csrf") != webCsrfToken) {
+        webServer.send(403, "text/plain; charset=utf-8", "Invalid form token.");
+        return;
+    }
+    if (!webServer.hasArg("home_ssid") || !webServer.hasArg("home_bssid") ||
+        !webServer.hasArg("gps_url") || !webServer.hasArg("gps_format") ||
+        !webServer.hasArg("exclude_ssids")) {
+        sendSettingsError("Missing one or more settings.");
+        return;
+    }
+
+    RuntimeSettings candidate = settings;
+    candidate.homeSsid = webServer.arg("home_ssid");
+    candidate.homeBssid = webServer.arg("home_bssid");
+    candidate.gpsApiUrl = webServer.arg("gps_url");
+    candidate.gpsApiFormat = webServer.arg("gps_format");
+    if (candidate.homeSsid.length() == 0 || candidate.homeSsid.length() > 32 ||
+        candidate.homeBssid.length() > 17 ||
+        candidate.gpsApiUrl.length() > 512 ||
+        (candidate.gpsApiFormat != "owntracks" && candidate.gpsApiFormat != "json")) {
+        sendSettingsError("Invalid network or GPS endpoint setting.");
+        return;
+    }
+
+    const String homePassword = webServer.arg("home_pass");
+    const String wigleToken = webServer.arg("wigle_token");
+    const String gpsBearer = webServer.arg("gps_bearer");
+    if (homePassword.length() > 63 || wigleToken.length() > 512 ||
+        gpsBearer.length() > 512) {
+        sendSettingsError("A password or token exceeds its allowed length.");
+        return;
+    }
+    if (webServer.hasArg("clear_home_pass")) candidate.homePassword = "";
+    else if (homePassword.length() > 0) candidate.homePassword = homePassword;
+    if (webServer.hasArg("clear_wigle_token")) candidate.wigleToken = "";
+    else if (wigleToken.length() > 0) candidate.wigleToken = wigleToken;
+    if (webServer.hasArg("clear_gps_bearer")) candidate.gpsApiBearerToken = "";
+    else if (gpsBearer.length() > 0) candidate.gpsApiBearerToken = gpsBearer;
+
+    String error;
+    if (!parseExcludedSsids(webServer.arg("exclude_ssids"),
+                            candidate.excludedSsids, error) ||
+        !readSecondsArgument("gps_interval", candidate.gpsLogIntervalSeconds) ||
+        !readSecondsArgument("wifi_interval", candidate.wifiScanIntervalSeconds) ||
+        !readSecondsArgument("upload_retry", candidate.uploadRetrySeconds) ||
+        !readSecondsArgument("home_timeout", candidate.homeConnectTimeoutSeconds) ||
+        !readSecondsArgument("idle_timeout", candidate.displayIdleTimeoutSeconds)) {
+        if (error.length() == 0) error = "Intervals must be between 1 and 3600 seconds.";
+        sendSettingsError(error);
+        return;
+    }
+    if (!webServer.hasArg("theme")) {
+        sendSettingsError("Missing theme setting.");
+        return;
+    }
+    const String theme = webServer.arg("theme");
+    if (theme != "0" && theme != "1" && theme != "2") {
+        sendSettingsError("Invalid theme.");
+        return;
+    }
+    candidate.theme = static_cast<uint8_t>(theme.toInt());
+
+    if (!saveRuntimeSettings(candidate)) {
+        lastStatus = "Preferences save failed";
+        webServer.send(500, "text/plain; charset=utf-8",
+                       "Could not save settings to device Preferences.");
+        return;
+    }
+    settings = candidate;
+    currentTheme = candidate.theme;
+    webServer.send(200, "text/html; charset=utf-8",
+        "<!doctype html><meta name=\"viewport\" content=\"width=device-width\">"
+        "<title>MCMD Bruce</title><body style=\"background:#090e18;color:#eaf2ff;"
+        "font:16px system-ui;padding:3rem\"><h1>Settings saved</h1>"
+        "<p>The device is restarting and will reconnect using the saved settings.</p></body>");
+    delay(700);
+    ESP.restart();
+}
+
+void handleStats() {
+    JsonDocument stats;
+    stats["gps_fix"] = hasValidFix();
+    stats["satellites"] = gps.satellites.isValid() ? gps.satellites.value() : 0;
+    stats["wifi_records"] = wifiRecords;
+    stats["gps_records"] = gpsRecords;
+    stats["last_ap"] = lastWifiName;
+    stats["ip"] = WiFi.localIP().toString();
+    stats["uptime"] = formatUptime();
+    stats["clock"] = displayClock();
+    String response;
+    serializeJson(stats, response);
+    webServer.sendHeader("Cache-Control", "no-store");
+    webServer.send(200, "application/json; charset=utf-8", response);
+}
+
+void registerWebRoutes() {
+    webCsrfToken = String(static_cast<unsigned long>(esp_random()), HEX) +
+                   String(static_cast<unsigned long>(esp_random()), HEX);
+    webServer.on("/", HTTP_GET, sendDashboard);
+    webServer.on("/save", HTTP_POST, handleSaveSettings);
+    webServer.on("/api/stats", HTTP_GET, handleStats);
+    webServer.onNotFound([]() {
+        webServer.send(404, "text/plain; charset=utf-8", "Not found.");
+    });
+}
+
+void startWebServer() {
+    if (webServerRunning) return;
+    webServer.begin();
+    webServerRunning = true;
+    Serial.printf("Configuration server started at http://%s/\n",
+                  WiFi.localIP().toString().c_str());
+}
+
 void updateDisplay() {
     const UiTheme &theme = kUiThemes[currentTheme];
     if (renderedUiTheme != currentTheme || renderedScreen != (menuOpen ? 1 : 0)) {
@@ -489,13 +1020,15 @@ void updateDisplay() {
     drawUiText(5, rightX + 8, 81, 92, 15, 2,
                String((unsigned long)wifiRecords), theme.text, theme.background);
 
-    drawUiText(6, 13, 107, M5.Lcd.width() - 26, 10, 1, lastWifiName,
+    const int16_t statusBarY = M5.Lcd.height() - 18 - 5;
+    drawUiText(6, 13, statusBarY + 4, M5.Lcd.width() - 26, 10, 1, lastWifiName,
                theme.text, theme.panel);
 }
 }
 
 void setup() {
     auto cfg = M5.config();
+    cfg.internal_rtc = true;
     M5.begin(cfg);
     M5.Lcd.wakeup();
     M5.Lcd.setRotation(3);
@@ -503,8 +1036,15 @@ void setup() {
     if (displayBrightness == 0) displayBrightness = 128;
     M5.Lcd.setBrightness(displayBrightness);
     Serial.begin(115200);
+    Serial.println("MCMD Bruce booted");
+    rtcVoltageLowAtBoot = M5.Rtc.isEnabled() && M5.Rtc.getVoltLow();
+    if (rtcVoltageLowAtBoot) {
+        Serial.println("RTC backup voltage low; awaiting GPS or NTP time");
+    }
     gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
     if (!LittleFS.begin(true)) lastStatus = "LittleFS failed";
+    loadRuntimeSettings();
+    registerWebRoutes();
     WiFi.mode(WIFI_STA);
     WiFi.disconnect(false);
     delay(100);
@@ -518,27 +1058,41 @@ void setup() {
 void loop() {
     M5.update();
     while (gpsSerial.available()) gps.encode(gpsSerial.read());
+    syncClockFromGps();
+    processNtpTimeSync();
 
     const bool buttonAPressed = M5.BtnA.wasPressed();
     const bool buttonBPressed = M5.BtnB.wasPressed();
+    const bool buttonCPressed = M5.BtnPWR.wasPressed();
     const bool buttonAHeld = M5.BtnA.isPressed();
     const bool buttonBHeld = M5.BtnB.isPressed();
+    const bool buttonCHeld = M5.BtnPWR.isPressed();
     const uint32_t now = millis();
     updateGpsIdleTimer(now);
     if (!screenAwake) {
-        if (buttonAPressed || buttonBPressed || buttonAHeld || buttonBHeld)
+        if (buttonAPressed || buttonBPressed || buttonCPressed ||
+            buttonAHeld || buttonBHeld || buttonCHeld)
             setDisplayAwake(true, now);
-    } else if (buttonAPressed || buttonBPressed) {
+    } else if (buttonAPressed || buttonBPressed || buttonCPressed) {
         screenAwakeSince = now;
         if (menuOpen) {
-            if (buttonAPressed) menuSelection = (menuSelection + 1) % kMenuItemCount;
+            if (buttonCPressed) {
+                menuSelection = (menuSelection + kMenuItemCount - 1) % kMenuItemCount;
+            }
             if (buttonBPressed) {
+                menuSelection = (menuSelection + 1) % kMenuItemCount;
+            }
+            if (buttonAPressed) {
                 switch (menuSelection) {
                     case 0:
                         loggingEnabled = !loggingEnabled;
                         break;
                     case 1:
                         currentTheme = (currentTheme + 1) % kUiThemeCount;
+                        if (preferencesReady &&
+                            preferences.putUInt("theme", currentTheme) == 0) {
+                            lastStatus = "Theme save failed";
+                        }
                         break;
                     case 2:
                         lastWifiScan = millis();
@@ -560,19 +1114,17 @@ void loop() {
                 menuOpen = true;
                 menuSelection = 0;
             }
-            if (buttonBPressed) {
-                lastUploadAttempt = 0;
-                lastStatus = "Upload requested";
-            }
         }
     }
 
     if (hasValidFix() &&
-        (lastGpsLog == 0 || millis() - lastGpsLog >= GPS_LOG_INTERVAL_SECONDS * 1000UL)) {
+        (lastGpsLog == 0 ||
+         millis() - lastGpsLog >= settings.gpsLogIntervalSeconds * 1000UL)) {
         lastGpsLog = millis();
         appendGpsRecord();
     }
-    if (lastWifiScan == 0 || millis() - lastWifiScan >= WIFI_SCAN_INTERVAL_SECONDS * 1000UL) {
+    if (lastWifiScan == 0 ||
+        millis() - lastWifiScan >= settings.wifiScanIntervalSeconds * 1000UL) {
         lastWifiScan = millis();
         scanNetworks();
     }
@@ -582,15 +1134,22 @@ void loop() {
     }
     if (WiFi.status() == WL_CONNECTED) {
         homeConnected = true;
+        startWebServer();
+        webServer.handleClient();
         uploadPending();
     } else {
+        if (webServerRunning) {
+            webServer.stop();
+            webServerRunning = false;
+        }
         homeConnected = false;
         homeAvailable = false;
     }
 
     const uint32_t displayNow = millis();
     updateGpsIdleTimer(displayNow);
-    if (screenAwake && displayNow - screenAwakeSince >= kDisplayIdleTimeoutMs &&
+    const uint32_t idleTimeoutMs = settings.displayIdleTimeoutSeconds * 1000UL;
+    if (screenAwake && displayNow - screenAwakeSince >= idleTimeoutMs &&
         displayIdleTimedOut(displayNow)) {
         setDisplayAwake(false, displayNow);
     }
