@@ -4,7 +4,8 @@
 #define HOME_AP_SSID "your-home-ssid"
 #define HOME_AP_PASSWORD "change-me"
 
-// Set a unique password for authenticated ArduinoOTA updates.
+// Use at least 8 characters for authenticated OTA, or leave blank for
+// unauthenticated OTA on a trusted network.
 #define OTA_PASSWORD "set-a-unique-ota-password"
 
 // Wigle uses the base64 value of "apiName:apiToken".
@@ -12,9 +13,11 @@
 
 // Set these to your receiver endpoint. Leave empty to disable GPS uploads.
 // GPS_API_FORMAT may be "owntracks" or "json".
-#define GPS_API_URL ""
+#define GPS_API_URL "https://gps.mgbeets.com/ingest/gps"
 #define GPS_API_FORMAT "owntracks"
 #define GPS_API_BEARER_TOKEN ""
+// Optional static token for the GPS server; falls back to GPS_API_BEARER_TOKEN.
+#define GPS_INGEST_TOKEN ""
 
 // Startup palette: 0 = Cyber, 1 = Amber, 2 = Matrix.
 #define UI_THEME 0

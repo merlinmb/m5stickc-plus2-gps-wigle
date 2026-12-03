@@ -22,11 +22,22 @@
 #define OTA_PASSWORD ""
 #endif
 
+#ifndef GPS_API_BEARER_TOKEN
+#define GPS_API_BEARER_TOKEN ""
+#endif
+
+#ifndef GPS_INGEST_TOKEN
+#define GPS_INGEST_TOKEN GPS_API_BEARER_TOKEN
+#endif
+
 namespace {
 constexpr char kWiglePath[] = "/wardrive.csv";
 constexpr char kGpsPath[] = "/gps.jsonl";
 constexpr char kWigleHost[] = "api.wigle.net";
 constexpr char kWigleUploadPath[] = "/api/v2/file/upload";
+constexpr char kLegacyGpsApiUrl[] = "https://gps.mgbeets.com";
+constexpr char kGpsApiUrl[] = "https://gps.mgbeets.com/ingest/gps";
+constexpr char kGpsBearerMigrationKey[] = "gps_bearer_v1";
 constexpr uint8_t kMenuItemCount = 5;
 constexpr uint8_t kMaxExcludedSsids = 32;
 constexpr uint32_t kMaxSettingSeconds = 3600;
@@ -53,6 +64,10 @@ constexpr UiTheme kUiThemes[] = {
 };
 constexpr size_t kUiThemeCount = sizeof(kUiThemes) / sizeof(kUiThemes[0]);
 
+const char *defaultGpsApiBearerToken() {
+    return GPS_INGEST_TOKEN[0] != '\0' ? GPS_INGEST_TOKEN : GPS_API_BEARER_TOKEN;
+}
+
 struct RuntimeSettings {
     String homeSsid = HOME_AP_SSID;
     String homePassword = HOME_AP_PASSWORD;
@@ -60,7 +75,7 @@ struct RuntimeSettings {
     String wigleToken = WIGLE_BASIC_TOKEN;
     String gpsApiUrl = GPS_API_URL;
     String gpsApiFormat = GPS_API_FORMAT;
-    String gpsApiBearerToken = GPS_API_BEARER_TOKEN;
+    String gpsApiBearerToken = defaultGpsApiBearerToken();
     String mqttServer = MQTT_SERVER;
     uint16_t mqttPort = MQTT_PORT;
     String mqttUsername = MQTT_USERNAME;
@@ -90,6 +105,7 @@ WebServer webServer(80);
 bool preferencesReady = false;
 bool webServerRunning = false;
 bool otaServiceRunning = false;
+bool otaPasswordWarningShown = false;
 String webCsrfToken;
 
 WiFiClient wifiClient;
@@ -621,8 +637,13 @@ bool uploadGps() {
 
     WiFiClientSecure secure;
     secure.setInsecure();
+    WiFiClient plain;
     HTTPClient http;
-    if (!http.begin(secure, settings.gpsApiUrl)) return false;
+    const bool isHttps = settings.gpsApiUrl.startsWith("https://");
+    const bool begun = isHttps
+        ? http.begin(secure, settings.gpsApiUrl)
+        : http.begin(plain, settings.gpsApiUrl);
+    if (!begun) return false;
     http.addHeader("Content-Type", settings.gpsApiFormat == "json" ? "application/json" : "application/jsonl");
     if (settings.gpsApiBearerToken.length() > 0)
         http.addHeader("Authorization", String("Bearer ") + settings.gpsApiBearerToken);
@@ -830,8 +851,36 @@ void loadRuntimeSettings() {
     settings.homeBssid = preferences.getString("home_bssid", HOME_AP_BSSID);
     settings.wigleToken = preferences.getString("wigle_token", WIGLE_BASIC_TOKEN);
     settings.gpsApiUrl = preferences.getString("gps_url", GPS_API_URL);
+    if (settings.gpsApiUrl == kLegacyGpsApiUrl ||
+        settings.gpsApiUrl == String(kLegacyGpsApiUrl) + "/") {
+        settings.gpsApiUrl = kGpsApiUrl;
+        if (preferences.putString("gps_url", settings.gpsApiUrl) == 0) {
+            lastStatus = "GPS endpoint migration failed";
+            Serial.println("Could not save migrated GPS endpoint URL");
+        } else {
+            Serial.println("Migrated GPS endpoint to /ingest/gps");
+        }
+    }
     settings.gpsApiFormat = preferences.getString("gps_format", GPS_API_FORMAT);
-    settings.gpsApiBearerToken = preferences.getString("gps_bearer", GPS_API_BEARER_TOKEN);
+    settings.gpsApiBearerToken = preferences.getString(
+        "gps_bearer", defaultGpsApiBearerToken());
+    if (!preferences.getBool(kGpsBearerMigrationKey, false)) {
+        bool migrationSaved = true;
+        if (settings.gpsApiBearerToken.length() == 0 &&
+            defaultGpsApiBearerToken()[0] != '\0') {
+            settings.gpsApiBearerToken = defaultGpsApiBearerToken();
+            if (preferences.putString("gps_bearer", settings.gpsApiBearerToken) == 0) {
+                lastStatus = "GPS token migration failed";
+                Serial.println("Could not save configured GPS bearer token");
+                migrationSaved = false;
+            }
+        }
+        if (migrationSaved &&
+            preferences.putBool(kGpsBearerMigrationKey, true) == 0) {
+            lastStatus = "GPS token migration failed";
+            Serial.println("Could not save GPS token migration state");
+        }
+    }
     settings.mqttServer = preferences.getString("mqtt_server", MQTT_SERVER);
     settings.mqttPort = preferences.getUShort("mqtt_port", MQTT_PORT);
     settings.mqttUsername = preferences.getString("mqtt_user", MQTT_USERNAME);
@@ -1253,9 +1302,21 @@ void startWebServer() {
 }
 
 void startOtaService() {
-    if (otaServiceRunning || OTA_PASSWORD[0] == '\0') return;
+    if (otaServiceRunning || WiFi.status() != WL_CONNECTED) return;
+    const size_t passwordLength = strlen(OTA_PASSWORD);
+    if (passwordLength > 0 && passwordLength < 8) {
+        if (!otaPasswordWarningShown) {
+            Serial.println("OTA disabled: use a blank OTA_PASSWORD or configure at least 8 characters");
+            otaPasswordWarningShown = true;
+        }
+        return;
+    }
     ArduinoOTA.setHostname("m5stickc-plus2-gps-wigle");
-    ArduinoOTA.setPassword(OTA_PASSWORD);
+    if (passwordLength > 0) {
+        ArduinoOTA.setPassword(OTA_PASSWORD);
+    } else {
+        Serial.println("OTA enabled without password protection");
+    }
     ArduinoOTA.onStart([]() {
         Serial.println("OTA update started");
     });
@@ -1349,9 +1410,6 @@ void setup() {
     M5.Lcd.setBrightness(displayBrightness);
     Serial.begin(115200);
     Serial.println("MCMD Bruce booted");
-    if (OTA_PASSWORD[0] == '\0') {
-        Serial.println("OTA disabled; configure a non-empty OTA_PASSWORD");
-    }
     rtcVoltageLowAtBoot = M5.Rtc.isEnabled() && M5.Rtc.getVoltLow();
     if (rtcVoltageLowAtBoot) {
         Serial.println("RTC backup voltage low; awaiting GPS or NTP time");
