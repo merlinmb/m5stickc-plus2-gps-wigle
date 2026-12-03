@@ -30,3 +30,11 @@
 
 // Optional fixed BSSID filter. Leave empty to identify home by SSID only.
 #define HOME_AP_BSSID ""
+
+// MQTT Configuration (only connects when on home network)
+#define MQTT_SERVER "192.168.1.55"
+#define MQTT_PORT 1883
+#define MQTT_USERNAME ""
+#define MQTT_PASSWORD ""
+// Set to empty string to disable MQTT
+#define MQTT_DEVICE_NAME "esp32_gps_wiggle"

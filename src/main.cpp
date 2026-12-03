@@ -5,9 +5,11 @@
 #include <TinyGPS++.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WiFiClient.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <PubSubClient.h>
 #include <esp_wifi.h>
 #include <esp_sntp.h>
 #include <sys/time.h>
@@ -54,6 +56,11 @@ struct RuntimeSettings {
     String gpsApiUrl = GPS_API_URL;
     String gpsApiFormat = GPS_API_FORMAT;
     String gpsApiBearerToken = GPS_API_BEARER_TOKEN;
+    String mqttServer = MQTT_SERVER;
+    uint16_t mqttPort = MQTT_PORT;
+    String mqttUsername = MQTT_USERNAME;
+    String mqttPassword = MQTT_PASSWORD;
+    String mqttDeviceName = MQTT_DEVICE_NAME;
     uint32_t gpsLogIntervalSeconds = GPS_LOG_INTERVAL_SECONDS;
     uint32_t wifiScanIntervalSeconds = WIFI_SCAN_INTERVAL_SECONDS;
     uint32_t homeConnectTimeoutSeconds = HOME_CONNECT_TIMEOUT_SECONDS;
@@ -69,6 +76,10 @@ WebServer webServer(80);
 bool preferencesReady = false;
 bool webServerRunning = false;
 String webCsrfToken;
+
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+bool mqttConnected = false;
 
 HardwareSerial gpsSerial(2);
 TinyGPSPlus gps;
@@ -108,6 +119,7 @@ int8_t renderedScreen = -1;
 String renderedMenuText[kMenuItemCount];
 bool renderedMenuSelected[kMenuItemCount] = {};
 bool renderedMenuValid[kMenuItemCount] = {};
+String renderedMenuHeader;
 
 void onNtpTimeSync(struct timeval *timeValue) {
     (void)timeValue;
@@ -397,6 +409,62 @@ void scanNetworks() {
         : String("Scanned ") + count + " APs";
 }
 
+void mqttPublishStat(const char *topic, const String &payload) {
+    if (!mqttClient.connected()) return;
+    char fullTopic[256];
+    snprintf(fullTopic, sizeof(fullTopic), "esp32/%s/%s", 
+             settings.mqttDeviceName.c_str(), topic);
+    mqttClient.publish(fullTopic, payload.c_str());
+    Serial.println("Published to topic: " + String(fullTopic) + " payload: " + payload);    
+}
+
+void mqttTransmitInitStat(String deviceName) {
+    Serial.println("Transmitting init status: "+deviceName);
+    mqttPublishStat("init", "{\"value1\":\"" + WiFi.localIP().toString() + 
+                    "\",\"value2\":\"" + WiFi.macAddress() + 
+                    "\",\"value3\":\"" + deviceName + "\"}");
+}
+
+bool mqttConnect() {
+    if (settings.mqttDeviceName.length() == 0 || settings.mqttServer.length() == 0) {
+        mqttConnected = false;
+        return false;
+    }
+    
+    mqttClient.setServer(settings.mqttServer.c_str(), settings.mqttPort);
+    
+    char clientId[64];
+    snprintf(clientId, sizeof(clientId), "esp32_%s_%06X", 
+             settings.mqttDeviceName.c_str(), ESP.getEfuseMac() & 0xFFFFFF);
+    
+    if (settings.mqttUsername.length() > 0) {
+        mqttClient.connect(clientId, settings.mqttUsername.c_str(), 
+                          settings.mqttPassword.c_str());
+    } else {
+        mqttClient.connect(clientId);
+    }
+    
+    mqttConnected = mqttClient.connected();
+    if (mqttConnected) {
+        Serial.printf("MQTT connected to %s:%u\n", settings.mqttServer.c_str(), settings.mqttPort);
+        mqttTransmitInitStat(settings.mqttDeviceName);
+    }
+    return mqttConnected;
+}
+
+void mqttUpdate() {
+    if (settings.mqttDeviceName.length() == 0 || settings.mqttServer.length() == 0) return;
+    
+    if (!mqttClient.connected()) {
+        mqttConnected = false;
+        if (homeConnected) {
+            mqttConnect();
+        }
+    } else {
+        mqttClient.loop();
+    }
+}
+
 bool connectHome() {
     if (settings.homeSsid.length() == 0) return false;
     WiFi.mode(WIFI_STA);
@@ -408,6 +476,9 @@ bool connectHome() {
         sntp_set_time_sync_notification_cb(onNtpTimeSync);
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
         ntpSyncStarted = true;
+    }
+    if (homeConnected) {
+        mqttConnect();
     }
     return homeConnected;
 }
@@ -552,14 +623,24 @@ void drawMainFrame(const UiTheme &theme) {
 
 void drawMenuFrame(const UiTheme &theme) {
     drawUiHeader(theme);
-    M5.Lcd.setTextColor(theme.muted, theme.background);
-    M5.Lcd.setTextSize(1);
-    M5.Lcd.setCursor(10, 30);
-    M5.Lcd.print("MENU");
+    renderedMenuHeader = "";
 
     invalidateUiText();
     renderedScreen = 1;
     renderedUiTheme = currentTheme;
+}
+
+void drawMenuHeader(const UiTheme &theme) {
+    String label = "MENU";
+    if (homeConnected) label += " - " + WiFi.localIP().toString();
+    if (renderedMenuHeader == label) return;
+
+    M5.Lcd.fillRect(0, 26, M5.Lcd.width(), 14, theme.background);
+    M5.Lcd.setTextColor(theme.muted, theme.background);
+    M5.Lcd.setTextSize(1);
+    M5.Lcd.setCursor(10, 30);
+    M5.Lcd.print(label);
+    renderedMenuHeader = label;
 }
 
 void drawMenuItem(uint8_t index, int16_t y, const String &text, bool selected,
@@ -671,6 +752,11 @@ void loadRuntimeSettings() {
     settings.gpsApiUrl = preferences.getString("gps_url", GPS_API_URL);
     settings.gpsApiFormat = preferences.getString("gps_format", GPS_API_FORMAT);
     settings.gpsApiBearerToken = preferences.getString("gps_bearer", GPS_API_BEARER_TOKEN);
+    settings.mqttServer = preferences.getString("mqtt_server", MQTT_SERVER);
+    settings.mqttPort = preferences.getUShort("mqtt_port", MQTT_PORT);
+    settings.mqttUsername = preferences.getString("mqtt_user", MQTT_USERNAME);
+    settings.mqttPassword = preferences.getString("mqtt_pass", MQTT_PASSWORD);
+    settings.mqttDeviceName = preferences.getString("mqtt_device", MQTT_DEVICE_NAME);
     settings.gpsLogIntervalSeconds = boundedSeconds(
         preferences.getUInt("gps_interval", GPS_LOG_INTERVAL_SECONDS),
         GPS_LOG_INTERVAL_SECONDS);
@@ -726,6 +812,11 @@ bool saveRuntimeSettings(const RuntimeSettings &candidate) {
     saved &= putString("gps_url", candidate.gpsApiUrl);
     saved &= putString("gps_format", candidate.gpsApiFormat);
     saved &= putString("gps_bearer", candidate.gpsApiBearerToken);
+    saved &= putString("mqtt_server", candidate.mqttServer);
+    saved &= putString("mqtt_user", candidate.mqttUsername);
+    saved &= putString("mqtt_pass", candidate.mqttPassword);
+    saved &= putString("mqtt_device", candidate.mqttDeviceName);
+    saved &= preferences.putUShort("mqtt_port", candidate.mqttPort) > 0;
     saved &= preferences.putUInt("gps_interval", candidate.gpsLogIntervalSeconds) > 0;
     saved &= preferences.putUInt("wifi_interval", candidate.wifiScanIntervalSeconds) > 0;
     saved &= preferences.putUInt("home_timeout", candidate.homeConnectTimeoutSeconds) > 0;
@@ -799,6 +890,15 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 
 <label>GPS bearer token<input name="gps_bearer" type="password" maxlength="512" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
 <label class="secret"><input type="checkbox" name="clear_gps_bearer" value="1"> Clear saved bearer token</label>
 </div></section>
+<section class="section"><h2>MQTT configuration</h2><div class="fields">
+<label>MQTT server address<input name="mqtt_server" type="text" maxlength="128" value="{{MQTT_SERVER}}"></label>
+<label>MQTT port<input name="mqtt_port" type="number" min="1" max="65535" value="{{MQTT_PORT}}"></label>
+<label>MQTT device name<input name="mqtt_device" type="text" maxlength="128" value="{{MQTT_DEVICE}}"></label>
+<label>MQTT username (optional)<input name="mqtt_user" type="text" maxlength="128" value="{{MQTT_USER}}"></label>
+<label class="secret"><input type="checkbox" name="clear_mqtt_pass" value="1"> Clear saved MQTT password</label>
+<label class="secret">MQTT password (optional)<input name="mqtt_pass" type="password" maxlength="128" value=""></label>
+<div class="hint">MQTT connects only when on the home network. Leave server address empty to disable.</div>
+</div></section>
 <section class="section"><h2>Device behavior</h2><div class="fields">
 <label>GPS log interval (seconds)<input name="gps_interval" type="number" min="1" max="3600" required value="{{GPS_INTERVAL}}"></label>
 <label>Wi-Fi scan interval (seconds)<input name="wifi_interval" type="number" min="1" max="3600" required value="{{WIFI_INTERVAL}}"></label>
@@ -833,6 +933,10 @@ setInterval(refreshStats,5000);
     page.replace("{{HOME_SSID}}", htmlEscape(settings.homeSsid));
     page.replace("{{HOME_BSSID}}", htmlEscape(settings.homeBssid));
     page.replace("{{GPS_URL}}", htmlEscape(settings.gpsApiUrl));
+    page.replace("{{MQTT_SERVER}}", htmlEscape(settings.mqttServer));
+    page.replace("{{MQTT_PORT}}", String(settings.mqttPort));
+    page.replace("{{MQTT_DEVICE}}", htmlEscape(settings.mqttDeviceName));
+    page.replace("{{MQTT_USER}}", htmlEscape(settings.mqttUsername));
     page.replace("{{GPS_INTERVAL}}", String(settings.gpsLogIntervalSeconds));
     page.replace("{{WIFI_INTERVAL}}", String(settings.wifiScanIntervalSeconds));
     page.replace("{{UPLOAD_RETRY}}", String(settings.uploadRetrySeconds));
@@ -912,6 +1016,31 @@ void handleSaveSettings() {
     else if (wigleToken.length() > 0) candidate.wigleToken = wigleToken;
     if (webServer.hasArg("clear_gps_bearer")) candidate.gpsApiBearerToken = "";
     else if (gpsBearer.length() > 0) candidate.gpsApiBearerToken = gpsBearer;
+
+    const String mqttServer = webServer.arg("mqtt_server");
+    const String mqttDevice = webServer.arg("mqtt_device");
+    const String mqttUser = webServer.arg("mqtt_user");
+    const String mqttPass = webServer.arg("mqtt_pass");
+    const String mqttPortStr = webServer.arg("mqtt_port");
+    if (mqttServer.length() > 128 || mqttDevice.length() > 128 ||
+        mqttUser.length() > 128 || mqttPass.length() > 128) {
+        sendSettingsError("An MQTT setting exceeds its allowed length.");
+        return;
+    }
+    candidate.mqttServer = mqttServer;
+    candidate.mqttDeviceName = mqttDevice;
+    candidate.mqttUsername = mqttUser;
+    uint16_t mqttPort = candidate.mqttPort;
+    if (mqttPortStr.length() > 0) {
+        mqttPort = static_cast<uint16_t>(mqttPortStr.toInt());
+        if (mqttPort == 0) {
+            sendSettingsError("MQTT port must be between 1 and 65535.");
+            return;
+        }
+    }
+    candidate.mqttPort = mqttPort;
+    if (webServer.hasArg("clear_mqtt_pass")) candidate.mqttPassword = "";
+    else if (mqttPass.length() > 0) candidate.mqttPassword = mqttPass;
 
     String error;
     if (!parseExcludedSsids(webServer.arg("exclude_ssids"),
@@ -1004,6 +1133,7 @@ void updateDisplay() {
                theme.muted, theme.panel, true);
 
     if (menuOpen) {
+        drawMenuHeader(theme);
         drawMenu(theme);
         return;
     }
@@ -1060,6 +1190,7 @@ void loop() {
     while (gpsSerial.available()) gps.encode(gpsSerial.read());
     syncClockFromGps();
     processNtpTimeSync();
+    mqttUpdate();
 
     const bool buttonAPressed = M5.BtnA.wasPressed();
     const bool buttonBPressed = M5.BtnB.wasPressed();
