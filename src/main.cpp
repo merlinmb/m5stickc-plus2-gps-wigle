@@ -409,20 +409,18 @@ void scanNetworks() {
         : String("Scanned ") + count + " APs";
 }
 
-void mqttPublishStat(const char *topic, const String &payload) {
+void mqttPublishStat(String deviceName, String topicPostFix, String value, bool retain) {
     if (!mqttClient.connected()) return;
-    char fullTopic[256];
-    snprintf(fullTopic, sizeof(fullTopic), "esp32/%s/%s", 
-             settings.mqttDeviceName.c_str(), topic);
-    mqttClient.publish(fullTopic, payload.c_str());
-    Serial.println("Published to topic: " + String(fullTopic) + " payload: " + payload);    
+    const String fullTopic = "stat/" + deviceName + "/" + topicPostFix;
+    mqttClient.publish(fullTopic.c_str(), value.c_str(), retain);
+    Serial.println("Published to topic: " + fullTopic + " payload: " + value);
 }
 
 void mqttTransmitInitStat(String deviceName) {
     Serial.println("Transmitting init status: "+deviceName);
-    mqttPublishStat("init", "{\"value1\":\"" + WiFi.localIP().toString() + 
+    mqttPublishStat(deviceName, "init", "{\"value1\":\"" + WiFi.localIP().toString() + 
                     "\",\"value2\":\"" + WiFi.macAddress() + 
-                    "\",\"value3\":\"" + deviceName + "\"}");
+                    "\",\"value3\":\"" + deviceName + "\"}", false);
 }
 
 bool mqttConnect() {
