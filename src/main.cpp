@@ -3,6 +3,7 @@
 #include <LittleFS.h>
 #include <M5StickCPlus2.h>
 #include <TinyGPS++.h>
+#include <ArduinoOTA.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <WiFiClient.h>
@@ -16,6 +17,10 @@
 #include <time.h>
 #include <vector>
 #include "config.h"
+
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""
+#endif
 
 namespace {
 constexpr char kWiglePath[] = "/wardrive.csv";
@@ -70,11 +75,20 @@ struct RuntimeSettings {
     std::vector<String> excludedSsids;
 };
 
+struct ScannedAccessPoint {
+    String ssid;
+    double latitude;
+    double longitude;
+    bool hasLocation;
+};
+
 RuntimeSettings settings;
+std::vector<ScannedAccessPoint> latestAccessPoints;
 Preferences preferences;
 WebServer webServer(80);
 bool preferencesReady = false;
 bool webServerRunning = false;
+bool otaServiceRunning = false;
 String webCsrfToken;
 
 WiFiClient wifiClient;
@@ -396,11 +410,18 @@ void appendWifiRecords(int count) {
 void scanNetworks() {
     const int count = WiFi.scanNetworks(false, true);
     const bool fixAvailable = hasValidFix();
+    latestAccessPoints.clear();
     homeAvailable = false;
     for (int i = 0; i < count; ++i) {
         if (isHomeNetwork(i)) homeAvailable = true;
         const String ssid = WiFi.SSID(i);
         if (ssid.length() > 0) lastWifiName = ssid;
+        latestAccessPoints.push_back({
+            ssid,
+            fixAvailable ? gps.location.lat() : 0,
+            fixAvailable ? gps.location.lng() : 0,
+            fixAvailable
+        });
     }
     if (count > 0 && fixAvailable) appendWifiRecords(count);
     WiFi.scanDelete();
@@ -855,6 +876,7 @@ h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.7px;margin:0}.sub,.hint{color
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0 24px}.card,.section{background:linear-gradient(145deg,#141f31,var(--panel));border:1px solid var(--line);border-radius:16px}
 .card{padding:16px;min-height:108px}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:1px}.value{font-size:21px;font-weight:700;overflow-wrap:anywhere;margin-top:8px}.value.small{font-size:16px}
 .section{padding:22px;margin-top:16px}.section h2{font-size:17px;margin:0 0 16px}.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.7px}td{font-variant-numeric:tabular-nums}tbody tr:last-child td{border-bottom:0}
 label{display:block;color:#cad7e8;font-size:13px}input,select,textarea{width:100%;margin-top:6px;border:1px solid #344760;border-radius:9px;background:#0b1320;color:var(--text);padding:10px 11px;font:inherit;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px #51e2d022}textarea{resize:vertical;min-height:116px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 .hint{margin-top:5px}.secret{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:12px;color:var(--muted)}.secret input{width:auto;margin:0}
@@ -872,6 +894,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 
 <article class="card"><div class="label">Device address</div><div id="ipAddress" class="value small">{{IP_ADDRESS}}</div><div class="hint">Local network only</div></article>
 <article class="card"><div class="label">Uptime</div><div id="uptime" class="value small">{{UPTIME}}</div><div class="hint">Device runtime</div></article>
 </section>
+<section class="section"><h2>Latest Wi-Fi scan</h2><div class="table-wrap"><table><thead><tr><th>AP name</th><th>GPS coordinates</th></tr></thead><tbody id="accessPoints"><tr><td colspan="2" class="hint">Waiting for scan data</td></tr></tbody></table></div></section>
 <form method="post" action="/save">
 <input type="hidden" name="csrf" value="{{CSRF}}">
 <section class="section"><h2>Home network</h2><div class="fields">
@@ -912,7 +935,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 
 </form>
 <p class="foot"><strong>Network access:</strong> No login is required. Anyone on the home LAN can view stats and change settings. HTTP is unencrypted; do not expose port 80 to the internet.</p>
 </main><script>
-async function refreshStats(){try{const r=await fetch('/api/stats',{cache:'no-store'});if(!r.ok)throw new Error('stats request failed');const s=await r.json();document.getElementById('gpsFix').textContent=s.gps_fix?'FIX':'NO FIX';document.getElementById('satellites').textContent=s.satellites;document.getElementById('wifiRecords').textContent=s.wifi_records;document.getElementById('gpsRecords').textContent=s.gps_records;document.getElementById('lastAp').textContent=s.last_ap||'-';document.getElementById('ipAddress').textContent=s.ip;document.getElementById('uptime').textContent=s.uptime;document.getElementById('statsStatus').textContent='● LIVE';}catch(e){document.getElementById('statsStatus').textContent='● STATS OFFLINE';}}
+function renderAccessPoints(accessPoints){const body=document.getElementById('accessPoints');body.replaceChildren();if(!accessPoints.length){const row=body.insertRow();const cell=row.insertCell();cell.colSpan=2;cell.className='hint';cell.textContent='No access points found in the latest scan';return;}for(const ap of accessPoints){const row=body.insertRow();row.insertCell().textContent=ap.ssid||'(hidden SSID)';row.insertCell().textContent=ap.has_location?`${Number(ap.latitude).toFixed(6)}, ${Number(ap.longitude).toFixed(6)}`:'No GPS fix at scan';}}
+async function refreshStats(){try{const r=await fetch('/api/stats',{cache:'no-store'});if(!r.ok)throw new Error('stats request failed');const s=await r.json();document.getElementById('gpsFix').textContent=s.gps_fix?'FIX':'NO FIX';document.getElementById('satellites').textContent=s.satellites;document.getElementById('wifiRecords').textContent=s.wifi_records;document.getElementById('gpsRecords').textContent=s.gps_records;document.getElementById('lastAp').textContent=s.last_ap||'-';document.getElementById('ipAddress').textContent=s.ip;document.getElementById('uptime').textContent=s.uptime;renderAccessPoints(s.access_points||[]);document.getElementById('statsStatus').textContent='● LIVE';}catch(e){document.getElementById('statsStatus').textContent='● STATS OFFLINE';}}
 setInterval(refreshStats,5000);
 </script></body></html>
 )MCMD";
@@ -1090,6 +1114,16 @@ void handleStats() {
     stats["ip"] = WiFi.localIP().toString();
     stats["uptime"] = formatUptime();
     stats["clock"] = displayClock();
+    JsonArray accessPoints = stats["access_points"].to<JsonArray>();
+    for (const ScannedAccessPoint &ap : latestAccessPoints) {
+        JsonObject item = accessPoints.add<JsonObject>();
+        item["ssid"] = ap.ssid;
+        item["has_location"] = ap.hasLocation;
+        if (ap.hasLocation) {
+            item["latitude"] = ap.latitude;
+            item["longitude"] = ap.longitude;
+        }
+    }
     String response;
     serializeJson(stats, response);
     webServer.sendHeader("Cache-Control", "no-store");
@@ -1112,6 +1146,25 @@ void startWebServer() {
     webServer.begin();
     webServerRunning = true;
     Serial.printf("Configuration server started at http://%s/\n",
+                  WiFi.localIP().toString().c_str());
+}
+
+void startOtaService() {
+    if (otaServiceRunning || OTA_PASSWORD[0] == '\0') return;
+    ArduinoOTA.setHostname("m5stickc-plus2-gps-wigle");
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() {
+        Serial.println("OTA update started");
+    });
+    ArduinoOTA.onEnd([]() {
+        Serial.println("\nOTA update complete");
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("OTA update error: %u\n", error);
+    });
+    ArduinoOTA.begin();
+    otaServiceRunning = true;
+    Serial.printf("OTA update service started at %s\n",
                   WiFi.localIP().toString().c_str());
 }
 
@@ -1152,6 +1205,34 @@ void updateDisplay() {
     drawUiText(6, 13, statusBarY + 4, M5.Lcd.width() - 26, 10, 1, lastWifiName,
                theme.text, theme.panel);
 }
+
+bool tryGpsBaud(uint32_t baud) {
+    gpsSerial.end();
+    gpsSerial.begin(baud, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+    const uint32_t initialChecksumCount = gps.passedChecksum();
+    const uint32_t startedAt = millis();
+    while (millis() - startedAt < 2500) {
+        while (gpsSerial.available()) gps.encode(gpsSerial.read());
+        if (gps.passedChecksum() != initialChecksumCount) return true;
+        delay(1);
+    }
+    return false;
+}
+
+void initializeGpsSerial() {
+    constexpr uint32_t baudRates[] = {115200, 9600};
+    while (true) {
+        for (const uint32_t baud : baudRates) {
+            Serial.printf("Checking GPS UART at %lu baud\n",
+                          static_cast<unsigned long>(baud));
+            if (tryGpsBaud(baud)) {
+                Serial.printf("GPS UART detected at %lu baud\n",
+                              static_cast<unsigned long>(baud));
+                return;
+            }
+        }
+    }
+}
 }
 
 void setup() {
@@ -1165,11 +1246,14 @@ void setup() {
     M5.Lcd.setBrightness(displayBrightness);
     Serial.begin(115200);
     Serial.println("MCMD Bruce booted");
+    if (OTA_PASSWORD[0] == '\0') {
+        Serial.println("OTA disabled; configure a non-empty OTA_PASSWORD");
+    }
     rtcVoltageLowAtBoot = M5.Rtc.isEnabled() && M5.Rtc.getVoltLow();
     if (rtcVoltageLowAtBoot) {
         Serial.println("RTC backup voltage low; awaiting GPS or NTP time");
     }
-    gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+    initializeGpsSerial();
     if (!LittleFS.begin(true)) lastStatus = "LittleFS failed";
     loadRuntimeSettings();
     registerWebRoutes();
@@ -1264,9 +1348,15 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) {
         homeConnected = true;
         startWebServer();
+        startOtaService();
+        if (otaServiceRunning) ArduinoOTA.handle();
         webServer.handleClient();
         uploadPending();
     } else {
+        if (otaServiceRunning) {
+            ArduinoOTA.end();
+            otaServiceRunning = false;
+        }
         if (webServerRunning) {
             webServer.stop();
             webServerRunning = false;

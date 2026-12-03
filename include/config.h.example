@@ -4,6 +4,9 @@
 #define HOME_AP_SSID "your-home-ssid"
 #define HOME_AP_PASSWORD "change-me"
 
+// Set a unique password for authenticated ArduinoOTA updates.
+#define OTA_PASSWORD "set-a-unique-ota-password"
+
 // Wigle uses the base64 value of "apiName:apiToken".
 #define WIGLE_BASIC_TOKEN ""
 
@@ -26,6 +29,7 @@
 // M5Stack GPS Module v1.1 on the M5StickC Plus2 Grove connector.
 #define GPS_RX_PIN 33
 #define GPS_TX_PIN 32
+// Retained for compatibility; startup probes 115200, then 9600 until valid NMEA.
 #define GPS_BAUD 9600
 
 // Optional fixed BSSID filter. Leave empty to identify home by SSID only.
