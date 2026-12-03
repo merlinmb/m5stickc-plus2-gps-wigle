@@ -84,6 +84,7 @@ struct ScannedAccessPoint {
 
 RuntimeSettings settings;
 std::vector<ScannedAccessPoint> latestAccessPoints;
+std::vector<String> loggedApNames;
 Preferences preferences;
 WebServer webServer(80);
 bool preferencesReady = false;
@@ -350,6 +351,59 @@ bool isExcludedSsid(const String &ssid) {
     return false;
 }
 
+bool isApNameLogged(const String &ssid) {
+    for (const String &logged : loggedApNames) {
+        if (ssid == logged) return true;
+    }
+    return false;
+}
+
+bool parseWigleSsid(const String &line, String &ssid) {
+    const int firstComma = line.indexOf(',');
+    if (firstComma < 0 || firstComma + 1 >= static_cast<int>(line.length()) ||
+        line[firstComma + 1] != '"') {
+        return false;
+    }
+
+    ssid = "";
+    bool escaped = false;
+    for (size_t i = static_cast<size_t>(firstComma) + 2; i < line.length(); ++i) {
+        const char value = line[i];
+        if (escaped) {
+            ssid += value;
+            escaped = false;
+        } else if (value == '\\') {
+            escaped = true;
+        } else if (value == '"') {
+            return true;
+        } else {
+            ssid += value;
+        }
+    }
+    return false;
+}
+
+void loadLoggedApNames() {
+    loggedApNames.clear();
+    if (!LittleFS.exists(kWiglePath)) return;
+
+    File file = LittleFS.open(kWiglePath, FILE_READ);
+    if (!file) {
+        lastStatus = "Wigle file read failed";
+        Serial.println("Could not read existing Wigle file for AP deduplication");
+        return;
+    }
+    while (file.available()) {
+        const String line = file.readStringUntil('\n');
+        String ssid;
+        if (parseWigleSsid(line, ssid) && ssid.length() > 0 &&
+            !isApNameLogged(ssid)) {
+            loggedApNames.push_back(ssid);
+        }
+    }
+    file.close();
+}
+
 void appendGpsRecord() {
     if (!loggingEnabled || !hasValidFix()) return;
     File file = LittleFS.open(kGpsPath, FILE_APPEND);
@@ -392,15 +446,22 @@ void appendWifiRecords(int count) {
     const uint32_t recordsBefore = wifiRecords;
     for (int i = 0; i < count; ++i) {
         const String ssid = WiFi.SSID(i);
-        if (isHomeNetwork(i) || isExcludedSsid(ssid)) continue;
+        if (isHomeNetwork(i) || isExcludedSsid(ssid) ||
+            (ssid.length() > 0 && isApNameLogged(ssid))) continue;
         const int channel = WiFi.channel(i);
         const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
-        file.printf("%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
-                    WiFi.BSSIDstr(i).c_str(), jsonEscape(ssid).c_str(),
-                    authMode(WiFi.encryptionType(i)).c_str(), isoTime().c_str(),
-                    channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
-                    gps.location.lng(), gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
-                    gps.hdop.isValid() ? gps.hdop.hdop() : 0.0);
+        const int written = file.printf(
+            "%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
+            WiFi.BSSIDstr(i).c_str(), jsonEscape(ssid).c_str(),
+            authMode(WiFi.encryptionType(i)).c_str(), isoTime().c_str(),
+            channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
+            gps.location.lng(), gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
+            gps.hdop.isValid() ? gps.hdop.hdop() : 0.0);
+        if (written <= 0) {
+            lastStatus = "Wigle record write failed";
+            continue;
+        }
+        if (ssid.length() > 0) loggedApNames.push_back(ssid);
         ++wifiRecords;
     }
     file.close();
@@ -530,7 +591,7 @@ bool uploadWigle() {
     const String response = client.readString();
     client.stop();
     if (response.indexOf("\"success\":true") < 0 && response.indexOf(" 200 ") < 0) return false;
-    LittleFS.remove(kWiglePath);
+    if (LittleFS.remove(kWiglePath)) loggedApNames.clear();
     return true;
 }
 
@@ -877,6 +938,7 @@ h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.7px;margin:0}.sub,.hint{color
 .card{padding:16px;min-height:108px}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:1px}.value{font-size:21px;font-weight:700;overflow-wrap:anywhere;margin-top:8px}.value.small{font-size:16px}
 .section{padding:22px;margin-top:16px}.section h2{font-size:17px;margin:0 0 16px}.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.7px}td{font-variant-numeric:tabular-nums}tbody tr:last-child td{border-bottom:0}
+.ap-add{width:34px;height:34px;padding:0;border:1px solid var(--line);border-radius:8px;background:#1a293d;color:var(--cyan);font-size:20px;line-height:1;cursor:pointer}.ap-add:disabled{opacity:.6;cursor:default}
 label{display:block;color:#cad7e8;font-size:13px}input,select,textarea{width:100%;margin-top:6px;border:1px solid #344760;border-radius:9px;background:#0b1320;color:var(--text);padding:10px 11px;font:inherit;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px #51e2d022}textarea{resize:vertical;min-height:116px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 .hint{margin-top:5px}.secret{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:12px;color:var(--muted)}.secret input{width:auto;margin:0}
@@ -894,7 +956,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 
 <article class="card"><div class="label">Device address</div><div id="ipAddress" class="value small">{{IP_ADDRESS}}</div><div class="hint">Local network only</div></article>
 <article class="card"><div class="label">Uptime</div><div id="uptime" class="value small">{{UPTIME}}</div><div class="hint">Device runtime</div></article>
 </section>
-<section class="section"><h2>Latest Wi-Fi scan</h2><div class="table-wrap"><table><thead><tr><th>AP name</th><th>GPS coordinates</th></tr></thead><tbody id="accessPoints"><tr><td colspan="2" class="hint">Waiting for scan data</td></tr></tbody></table></div></section>
+<section class="section"><h2>Latest Wi-Fi scan</h2><div class="table-wrap"><table><thead><tr><th>AP name</th><th>GPS coordinates</th><th>Whitelist</th></tr></thead><tbody id="accessPoints"><tr><td colspan="3" class="hint">Waiting for scan data</td></tr></tbody></table></div></section>
 <form method="post" action="/save">
 <input type="hidden" name="csrf" value="{{CSRF}}">
 <section class="section"><h2>Home network</h2><div class="fields">
@@ -935,7 +997,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 
 </form>
 <p class="foot"><strong>Network access:</strong> No login is required. Anyone on the home LAN can view stats and change settings. HTTP is unencrypted; do not expose port 80 to the internet.</p>
 </main><script>
-function renderAccessPoints(accessPoints){const body=document.getElementById('accessPoints');body.replaceChildren();if(!accessPoints.length){const row=body.insertRow();const cell=row.insertCell();cell.colSpan=2;cell.className='hint';cell.textContent='No access points found in the latest scan';return;}for(const ap of accessPoints){const row=body.insertRow();row.insertCell().textContent=ap.ssid||'(hidden SSID)';row.insertCell().textContent=ap.has_location?`${Number(ap.latitude).toFixed(6)}, ${Number(ap.longitude).toFixed(6)}`:'No GPS fix at scan';}}
+function renderAccessPoints(accessPoints){const body=document.getElementById('accessPoints');body.replaceChildren();if(!accessPoints.length){const row=body.insertRow();const cell=row.insertCell();cell.colSpan=3;cell.className='hint';cell.textContent='No access points found in the latest scan';return;}for(const ap of accessPoints){const row=body.insertRow();row.insertCell().textContent=ap.ssid||'(hidden SSID)';row.insertCell().textContent=ap.has_location?`${Number(ap.latitude).toFixed(6)}, ${Number(ap.longitude).toFixed(6)}`:'No GPS fix at scan';const cell=row.insertCell();const button=document.createElement('button');button.type='button';button.className='ap-add';button.textContent=ap.excluded?'✓':'+';button.disabled=ap.excluded||!ap.ssid;button.title=ap.excluded?'Already on the never-log list':ap.ssid?'Add AP name to the never-log list':'Hidden AP has no name';button.setAttribute('aria-label',button.title);if(ap.ssid&&!ap.excluded)button.addEventListener('click',()=>addApToWhitelist(ap.ssid,button));cell.appendChild(button);}}
+async function addApToWhitelist(ssid,button){button.disabled=true;try{const csrf=document.querySelector('input[name="csrf"]').value;const response=await fetch('/api/whitelist',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({ssid,csrf})});const message=await response.text();if(!response.ok)throw new Error(message||'Could not add AP name');button.textContent='✓';button.title=message;button.setAttribute('aria-label',message);const list=document.querySelector('textarea[name="exclude_ssids"]');const names=list.value.split(/\r?\n/);if(!names.includes(ssid))list.value+=(list.value?'\n':'')+ssid;}catch(error){button.disabled=false;alert(error.message);}}
 async function refreshStats(){try{const r=await fetch('/api/stats',{cache:'no-store'});if(!r.ok)throw new Error('stats request failed');const s=await r.json();document.getElementById('gpsFix').textContent=s.gps_fix?'FIX':'NO FIX';document.getElementById('satellites').textContent=s.satellites;document.getElementById('wifiRecords').textContent=s.wifi_records;document.getElementById('gpsRecords').textContent=s.gps_records;document.getElementById('lastAp').textContent=s.last_ap||'-';document.getElementById('ipAddress').textContent=s.ip;document.getElementById('uptime').textContent=s.uptime;renderAccessPoints(s.access_points||[]);document.getElementById('statsStatus').textContent='● LIVE';}catch(e){document.getElementById('statsStatus').textContent='● STATS OFFLINE';}}
 setInterval(refreshStats,5000);
 </script></body></html>
@@ -1118,6 +1181,7 @@ void handleStats() {
     for (const ScannedAccessPoint &ap : latestAccessPoints) {
         JsonObject item = accessPoints.add<JsonObject>();
         item["ssid"] = ap.ssid;
+        item["excluded"] = isExcludedSsid(ap.ssid);
         item["has_location"] = ap.hasLocation;
         if (ap.hasLocation) {
             item["latitude"] = ap.latitude;
@@ -1130,12 +1194,51 @@ void handleStats() {
     webServer.send(200, "application/json; charset=utf-8", response);
 }
 
+void handleAddWhitelistAp() {
+    if (!webServer.hasArg("csrf") || webServer.arg("csrf") != webCsrfToken) {
+        webServer.send(403, "text/plain; charset=utf-8", "Invalid form token.");
+        return;
+    }
+    if (!webServer.hasArg("ssid")) {
+        sendSettingsError("Missing AP name.");
+        return;
+    }
+    const String ssid = webServer.arg("ssid");
+    if (ssid.length() == 0 || ssid.length() > 32 ||
+        ssid.indexOf('\n') >= 0 || ssid.indexOf('\r') >= 0) {
+        sendSettingsError("AP names must be 1 to 32 characters without line breaks.");
+        return;
+    }
+    if (isExcludedSsid(ssid)) {
+        webServer.send(200, "text/plain; charset=utf-8", "Already on the never-log list.");
+        return;
+    }
+    if (settings.excludedSsids.size() >= kMaxExcludedSsids) {
+        webServer.send(409, "text/plain; charset=utf-8",
+                       "The AP exclusion list is limited to 32 names.");
+        return;
+    }
+
+    RuntimeSettings candidate = settings;
+    candidate.excludedSsids.push_back(ssid);
+    if (!saveRuntimeSettings(candidate)) {
+        lastStatus = "Preferences save failed";
+        webServer.send(500, "text/plain; charset=utf-8",
+                       "Could not save the AP exclusion list.");
+        return;
+    }
+    settings = candidate;
+    webServer.send(200, "text/plain; charset=utf-8",
+                   "Added to the never-log list.");
+}
+
 void registerWebRoutes() {
     webCsrfToken = String(static_cast<unsigned long>(esp_random()), HEX) +
                    String(static_cast<unsigned long>(esp_random()), HEX);
     webServer.on("/", HTTP_GET, sendDashboard);
     webServer.on("/save", HTTP_POST, handleSaveSettings);
     webServer.on("/api/stats", HTTP_GET, handleStats);
+    webServer.on("/api/whitelist", HTTP_POST, handleAddWhitelistAp);
     webServer.onNotFound([]() {
         webServer.send(404, "text/plain; charset=utf-8", "Not found.");
     });
@@ -1254,7 +1357,11 @@ void setup() {
         Serial.println("RTC backup voltage low; awaiting GPS or NTP time");
     }
     initializeGpsSerial();
-    if (!LittleFS.begin(true)) lastStatus = "LittleFS failed";
+    if (!LittleFS.begin(true)) {
+        lastStatus = "LittleFS failed";
+    } else {
+        loadLoggedApNames();
+    }
     loadRuntimeSettings();
     registerWebRoutes();
     WiFi.mode(WIFI_STA);
