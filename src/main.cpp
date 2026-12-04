@@ -15,6 +15,7 @@
 #include <esp_sntp.h>
 #include <sys/time.h>
 #include <time.h>
+#include <algorithm>
 #include <vector>
 #include "config.h"
 
@@ -33,6 +34,15 @@
 namespace {
 constexpr char kWiglePath[] = "/wardrive.csv";
 constexpr char kGpsPath[] = "/gps.jsonl";
+// AP sightings for the GPS server; deduplicated by BSSID until uploaded.
+constexpr char kServerWifiPath[] = "/wifi.jsonl";
+constexpr size_t kMaxServerWifiLogBytes = 192 * 1024;
+constexpr size_t kUploadBatchRecords = 100;
+constexpr size_t kUploadBatchBytes = 24 * 1024;
+// Stop logging when less than this much LittleFS space remains.
+constexpr size_t kMinFreeStorageBytes = 32 * 1024;
+constexpr double kMinGpsMovementMeters = 15.0;
+constexpr double kMinGpsMovementSpeedKmph = 5.0;
 constexpr char kWigleHost[] = "api.wigle.net";
 constexpr char kWigleUploadPath[] = "/api/v2/file/upload";
 constexpr char kLegacyGpsApiUrl[] = "https://gps.mgbeets.com";
@@ -99,7 +109,9 @@ struct ScannedAccessPoint {
 
 RuntimeSettings settings;
 std::vector<ScannedAccessPoint> latestAccessPoints;
-std::vector<String> loggedApNames;
+// Sorted BSSIDs already in the pending WiGLE CSV and server AP log.
+std::vector<uint64_t> wigleBssids;
+std::vector<uint64_t> serverBssids;
 Preferences preferences;
 WebServer webServer(80);
 bool preferencesReady = false;
@@ -120,6 +132,9 @@ uint32_t lastWifiScan = 0;
 uint32_t lastUploadAttempt = 0;
 uint32_t gpsRecords = 0;
 uint32_t wifiRecords = 0;
+double lastGpsLogLatitude = 0.0;
+double lastGpsLogLongitude = 0.0;
+bool hasLastGpsLogLocation = false;
 bool homeAvailable = false;
 bool homeConnected = false;
 bool loggingEnabled = true;
@@ -367,61 +382,86 @@ bool isExcludedSsid(const String &ssid) {
     return false;
 }
 
-bool isApNameLogged(const String &ssid) {
-    for (const String &logged : loggedApNames) {
-        if (ssid == logged) return true;
-    }
-    return false;
+uint64_t bssidKey(const uint8_t *b) {
+    uint64_t key = 0;
+    for (int i = 0; i < 6; ++i) key = (key << 8) | b[i];
+    return key;
 }
 
-bool parseWigleSsid(const String &line, String &ssid) {
-    const int firstComma = line.indexOf(',');
-    if (firstComma < 0 || firstComma + 1 >= static_cast<int>(line.length()) ||
-        line[firstComma + 1] != '"') {
-        return false;
+// Parses "aa:bb:cc:dd:ee:ff" starting at offset.
+bool parseBssidKey(const String &text, int offset, uint64_t &key) {
+    if (offset < 0 || text.length() < static_cast<size_t>(offset) + 17) return false;
+    uint8_t bytes[6];
+    for (int i = 0; i < 6; ++i) {
+        const int position = offset + i * 3;
+        if (!isxdigit((unsigned char)text[position]) ||
+            !isxdigit((unsigned char)text[position + 1]) ||
+            (i < 5 && text[position + 2] != ':')) return false;
+        const char hex[3] = {text[position], text[position + 1], '\0'};
+        bytes[i] = (uint8_t)strtoul(hex, nullptr, 16);
     }
-
-    ssid = "";
-    bool escaped = false;
-    for (size_t i = static_cast<size_t>(firstComma) + 2; i < line.length(); ++i) {
-        const char value = line[i];
-        if (escaped) {
-            ssid += value;
-            escaped = false;
-        } else if (value == '\\') {
-            escaped = true;
-        } else if (value == '"') {
-            return true;
-        } else {
-            ssid += value;
-        }
-    }
-    return false;
+    key = bssidKey(bytes);
+    return true;
 }
 
-void loadLoggedApNames() {
-    loggedApNames.clear();
-    if (!LittleFS.exists(kWiglePath)) return;
+bool bssidSeen(const std::vector<uint64_t> &seen, uint64_t key) {
+    return std::binary_search(seen.begin(), seen.end(), key);
+}
 
-    File file = LittleFS.open(kWiglePath, FILE_READ);
+void rememberBssid(std::vector<uint64_t> &seen, uint64_t key) {
+    const auto position = std::lower_bound(seen.begin(), seen.end(), key);
+    if (position == seen.end() || *position != key) seen.insert(position, key);
+}
+
+// Rebuilds a dedup set from a pending log so reboots do not re-log APs.
+// marker is the text that precedes the BSSID on each line ("" = line start).
+void loadLoggedBssids(const char *path, const char *marker,
+                      std::vector<uint64_t> &seen) {
+    seen.clear();
+    if (!LittleFS.exists(path)) return;
+    File file = LittleFS.open(path, FILE_READ);
     if (!file) {
-        lastStatus = "Wigle file read failed";
-        Serial.println("Could not read existing Wigle file for AP deduplication");
+        lastStatus = "AP log read failed";
+        Serial.printf("Could not read %s for AP deduplication\n", path);
         return;
     }
+    const size_t markerLength = strlen(marker);
     while (file.available()) {
         const String line = file.readStringUntil('\n');
-        String ssid;
-        if (parseWigleSsid(line, ssid) && ssid.length() > 0 &&
-            !isApNameLogged(ssid)) {
-            loggedApNames.push_back(ssid);
-        }
+        const int found = markerLength == 0 ? 0 : line.indexOf(marker);
+        uint64_t key;
+        if (found >= 0 && parseBssidKey(line, found + markerLength, key))
+            rememberBssid(seen, key);
     }
     file.close();
+    Serial.printf("Loaded %u logged BSSIDs from %s\n", (unsigned)seen.size(), path);
+}
+
+bool storageHasRoom() {
+    return LittleFS.totalBytes() - LittleFS.usedBytes() >= kMinFreeStorageBytes;
+}
+
+// Skip fixes while stationary so a parked device does not fill its storage.
+bool shouldLogGpsRecord() {
+    if (!hasLastGpsLogLocation) return true;
+    const double latitude = gps.location.lat();
+    const double longitude = gps.location.lng();
+    if (latitude == lastGpsLogLatitude && longitude == lastGpsLogLongitude)
+        return false;
+    const double distanceMeters = TinyGPSPlus::distanceBetween(
+        lastGpsLogLatitude, lastGpsLogLongitude, latitude, longitude);
+    const bool speedAboveThreshold = gps.speed.isValid() &&
+        gps.speed.age() < 10000 &&
+        gps.speed.kmph() > kMinGpsMovementSpeedKmph;
+    return distanceMeters > kMinGpsMovementMeters || speedAboveThreshold;
 }
 
 void appendGpsRecord() {
     if (!loggingEnabled || !hasValidFix()) return;
+    if (!storageHasRoom()) {
+        lastStatus = "Storage full; GPS skipped";
+        return;
+    }
     File file = LittleFS.open(kGpsPath, FILE_APPEND);
     if (!file) {
         lastStatus = "GPS file open failed";
@@ -439,9 +479,16 @@ void appendGpsRecord() {
     doc["vac"] = gps.speed.isValid() ? gps.speed.kmph() : 0;
     doc["sat"] = gps.satellites.isValid() ? gps.satellites.value() : 0;
     doc["ts"] = isoTime();
-    serializeJson(doc, file);
-    file.println();
+    const size_t serializedBytes = serializeJson(doc, file);
+    const size_t lineEndingBytes = file.println();
     file.close();
+    if (serializedBytes == 0 || lineEndingBytes == 0) {
+        lastStatus = "GPS record write failed";
+        return;
+    }
+    lastGpsLogLatitude = gps.location.lat();
+    lastGpsLogLongitude = gps.location.lng();
+    hasLastGpsLogLocation = true;
     ++gpsRecords;
 }
 
@@ -450,38 +497,105 @@ void writeWigleHeader(File &file) {
     file.println("MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type");
 }
 
+// Returns a closed File when server AP logging is disabled or the log is full,
+// so a server that rejects AP records cannot exhaust storage.
+File openServerWifiLog() {
+    if (settings.gpsApiUrl.length() == 0) return File();
+    File file = LittleFS.open(kServerWifiPath, FILE_APPEND);
+    if (!file) {
+        Serial.println("Could not open wifi.jsonl; AP records for the server skipped");
+        return File();
+    }
+    if (file.size() >= kMaxServerWifiLogBytes) {
+        file.close();
+        Serial.println("wifi.jsonl is full; AP records for the server paused until upload");
+        return File();
+    }
+    return file;
+}
+
+bool appendServerWifiRecord(File &file, int index, const String &ssid,
+                            const String &mac, const String &timestamp,
+                            uint32_t tst, double alt, double acc) {
+    JsonDocument doc;
+    doc["_type"] = "wifi";
+    doc["tid"] = "M5";
+    doc["tst"] = tst;
+    doc["ts"] = timestamp;
+    doc["bssid"] = mac;
+    doc["ssid"] = ssid;
+    doc["rssi"] = WiFi.RSSI(index);
+    doc["ch"] = WiFi.channel(index);
+    doc["auth"] = authMode(WiFi.encryptionType(index));
+    doc["lat"] = gps.location.lat();
+    doc["lon"] = gps.location.lng();
+    doc["alt"] = alt;
+    doc["acc"] = acc;
+    const size_t serializedBytes = serializeJson(doc, file);
+    return serializedBytes > 0 && file.println() > 0;
+}
+
 void appendWifiRecords(int count) {
     if (!hasValidFix()) return;
+    if (!storageHasRoom()) {
+        lastStatus = "Storage full; APs skipped";
+        return;
+    }
     File file = LittleFS.open(kWiglePath, FILE_APPEND);
     if (!file) {
         lastStatus = "Wigle file open failed";
         return;
     }
     if (file.size() == 0) writeWigleHeader(file);
+    File server = openServerWifiLog();
 
+    const String timestamp = isoTime();
+    const uint32_t tst = unixTime();
+    const double alt = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
+    const double acc = gps.hdop.isValid() ? gps.hdop.hdop() : 0.0;
     const uint32_t recordsBefore = wifiRecords;
+    uint32_t serverAdded = 0;
     for (int i = 0; i < count; ++i) {
         const String ssid = WiFi.SSID(i);
-        if (isHomeNetwork(i) || isExcludedSsid(ssid) ||
-            (ssid.length() > 0 && isApNameLogged(ssid))) continue;
-        const int channel = WiFi.channel(i);
-        const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
-        const int written = file.printf(
-            "%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
-            WiFi.BSSIDstr(i).c_str(), jsonEscape(ssid).c_str(),
-            authMode(WiFi.encryptionType(i)).c_str(), isoTime().c_str(),
-            channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
-            gps.location.lng(), gps.altitude.isValid() ? gps.altitude.meters() : 0.0,
-            gps.hdop.isValid() ? gps.hdop.hdop() : 0.0);
-        if (written <= 0) {
-            lastStatus = "Wigle record write failed";
-            continue;
+        if (isHomeNetwork(i) || isExcludedSsid(ssid)) continue;
+        // Deduplicate by BSSID: one SSID is often broadcast by many APs.
+        const uint8_t *bssid = WiFi.BSSID(i);
+        if (bssid == nullptr) continue;
+        const uint64_t key = bssidKey(bssid);
+        const String mac = WiFi.BSSIDstr(i);
+        if (!bssidSeen(wigleBssids, key)) {
+            const int channel = WiFi.channel(i);
+            const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
+            const int written = file.printf(
+                "%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
+                mac.c_str(), jsonEscape(ssid).c_str(),
+                authMode(WiFi.encryptionType(i)).c_str(), timestamp.c_str(),
+                channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
+                gps.location.lng(), alt, acc);
+            if (written <= 0) {
+                lastStatus = "Wigle record write failed";
+            } else {
+                rememberBssid(wigleBssids, key);
+                ++wifiRecords;
+            }
         }
-        if (ssid.length() > 0) loggedApNames.push_back(ssid);
-        ++wifiRecords;
+        if (server && !bssidSeen(serverBssids, key)) {
+            if (appendServerWifiRecord(server, i, ssid, mac, timestamp, tst, alt, acc)) {
+                rememberBssid(serverBssids, key);
+                ++serverAdded;
+            } else {
+                lastStatus = "Server AP record write failed";
+            }
+        }
     }
     file.close();
-    if (wifiRecords != recordsBefore) lastWifiRecordMs = millis();
+    if (server) server.close();
+    if (wifiRecords != recordsBefore || serverAdded > 0) {
+        lastWifiRecordMs = millis();
+        Serial.printf("Logged %lu new APs to WiGLE CSV, %lu to wifi.jsonl\n",
+                      (unsigned long)(wifiRecords - recordsBefore),
+                      (unsigned long)serverAdded);
+    }
 }
 
 void scanNetworks() {
@@ -585,8 +699,12 @@ bool uploadWigle() {
     if (!file) return false;
 
     WiFiClientSecure client;
+    // The default 1 s read timeout is shorter than WiGLE's processing time,
+    // which made successful uploads look failed and repeat.
+    client.setTimeout(15000);
     client.setInsecure();
     if (!client.connect(kWigleHost, 443)) {
+        Serial.println("WiGLE upload failed: TLS connection failed");
         file.close();
         return false;
     }
@@ -606,51 +724,113 @@ bool uploadWigle() {
     file.close();
     const String response = client.readString();
     client.stop();
-    if (response.indexOf("\"success\":true") < 0 && response.indexOf(" 200 ") < 0) return false;
-    if (LittleFS.remove(kWiglePath)) loggedApNames.clear();
+    if (response.indexOf("\"success\":true") < 0 && response.indexOf(" 200 ") < 0) {
+        Serial.println("WiGLE upload failed: server response did not confirm success");
+        return false;
+    }
+    if (!LittleFS.remove(kWiglePath)) {
+        Serial.println("WiGLE upload succeeded but wardrive.csv could not be removed");
+        return false;
+    }
+    wigleBssids.clear();
+    Serial.println("WiGLE upload succeeded; wardrive.csv removed");
     return true;
 }
 
-bool uploadGps() {
-    if (settings.gpsApiUrl.length() == 0 || !LittleFS.exists(kGpsPath)) return true;
-    File file = LittleFS.open(kGpsPath, FILE_READ);
-    if (!file) return false;
-
-    String body;
-    body.reserve(file.size() + 2);
-    if (settings.gpsApiFormat == "json") {
-        body = "[";
-        bool first = true;
-        while (file.available()) {
-            String line = file.readStringUntil('\n');
-            line.trim();
-            if (line.length() == 0) continue;
-            if (!first) body += ",";
-            body += line;
-            first = false;
-        }
-        body += "]";
-    } else {
-        body = file.readString();
-    }
-    file.close();
-
+bool postRecords(const String &body, bool asJson, const char *label,
+                 size_t records) {
     WiFiClientSecure secure;
     secure.setInsecure();
     WiFiClient plain;
     HTTPClient http;
     const bool isHttps = settings.gpsApiUrl.startsWith("https://");
+    http.setConnectTimeout(15000);
+    http.setTimeout(15000);
+    const uint32_t startedAt = millis();
     const bool begun = isHttps
         ? http.begin(secure, settings.gpsApiUrl)
         : http.begin(plain, settings.gpsApiUrl);
-    if (!begun) return false;
-    http.addHeader("Content-Type", settings.gpsApiFormat == "json" ? "application/json" : "application/jsonl");
+    if (!begun) {
+        Serial.printf("%s upload failed: HTTPClient could not parse the endpoint URL\n", label);
+        return false;
+    }
+    http.addHeader("Content-Type", asJson ? "application/json" : "application/jsonl");
     if (settings.gpsApiBearerToken.length() > 0)
         http.addHeader("Authorization", String("Bearer ") + settings.gpsApiBearerToken);
     const int code = http.POST(body);
+    String response = code > 0 ? http.getString() : http.errorToString(code);
     http.end();
-    if (code < 200 || code >= 300) return false;
-    LittleFS.remove(kGpsPath);
+    if (response.length() > 160) response = response.substring(0, 160);
+    response.replace('\r', ' ');
+    response.replace('\n', ' ');
+    Serial.printf("%s upload: %u records, %u bytes -> HTTP %d after %lu ms: %s\n",
+                  label, (unsigned)records, (unsigned)body.length(), code,
+                  (unsigned long)(millis() - startedAt), response.c_str());
+    return code >= 200 && code < 300;
+}
+
+// Uploads a JSON Lines log in batches so neither device RAM nor the server's
+// request limits bound the file size. The file is removed only after every
+// batch succeeds; the server deduplicates batches that are sent again.
+bool uploadJsonlFile(const char *path, const char *label) {
+    if (settings.gpsApiUrl.length() == 0 || !LittleFS.exists(path)) return true;
+    File file = LittleFS.open(path, FILE_READ);
+    if (!file) {
+        Serial.printf("%s upload failed: could not open %s\n", label, path);
+        return false;
+    }
+
+    const bool asJson = settings.gpsApiFormat == "json";
+    String batch;
+    batch.reserve(kUploadBatchBytes + 512);
+    size_t batchRecords = 0;
+    size_t sentRecords = 0;
+    size_t skippedLines = 0;
+    bool ok = true;
+    while (ok) {
+        const bool more = file.available();
+        if (more) {
+            String line = file.readStringUntil('\n');
+            line.trim();
+            if (line.length() > 0) {
+                // A line cut short by power loss would make the server reject
+                // the whole batch on every retry, so drop it here instead.
+                JsonDocument check;
+                if (deserializeJson(check, line) || !check.is<JsonObject>()) {
+                    ++skippedLines;
+                } else {
+                    batch += line;
+                    batch += asJson ? ',' : '\n';
+                    ++batchRecords;
+                }
+            }
+        }
+        if (batchRecords > 0 &&
+            (!more || batchRecords >= kUploadBatchRecords ||
+             batch.length() >= kUploadBatchBytes)) {
+            if (asJson) batch = "[" + batch.substring(0, batch.length() - 1) + "]";
+            ok = postRecords(batch, asJson, label, batchRecords);
+            if (ok) sentRecords += batchRecords;
+            batch = "";
+            batchRecords = 0;
+        }
+        if (!more) break;
+    }
+    file.close();
+    if (skippedLines > 0)
+        Serial.printf("%s upload: skipped %u unreadable lines in %s\n", label,
+                      (unsigned)skippedLines, path);
+    if (!ok) {
+        Serial.printf("%s upload incomplete after %u records; %s kept for retry\n",
+                      label, (unsigned)sentRecords, path);
+        return false;
+    }
+    if (!LittleFS.remove(path)) {
+        Serial.printf("%s upload succeeded but %s could not be removed\n", label, path);
+        return false;
+    }
+    Serial.printf("%s upload succeeded: %u records; %s removed\n", label,
+                  (unsigned)sentRecords, path);
     return true;
 }
 
@@ -658,8 +838,10 @@ void uploadPending() {
     if (!homeConnected || millis() - lastUploadAttempt < settings.uploadRetrySeconds * 1000UL) return;
     lastUploadAttempt = millis();
     const bool wigleOk = uploadWigle();
-    const bool gpsOk = uploadGps();
-    lastStatus = wigleOk && gpsOk ? "Uploads complete" : "Upload retry pending";
+    const bool gpsOk = uploadJsonlFile(kGpsPath, "GPS");
+    const bool wifiOk = uploadJsonlFile(kServerWifiPath, "AP");
+    if (wifiOk) serverBssids.clear();
+    lastStatus = wigleOk && gpsOk && wifiOk ? "Uploads complete" : "Upload retry pending";
 }
 
 void drawUiText(uint8_t slot, int16_t x, int16_t y, int16_t width, int16_t height,
@@ -1418,7 +1600,8 @@ void setup() {
     if (!LittleFS.begin(true)) {
         lastStatus = "LittleFS failed";
     } else {
-        loadLoggedApNames();
+        loadLoggedBssids(kWiglePath, "", wigleBssids);
+        loadLoggedBssids(kServerWifiPath, "\"bssid\":\"", serverBssids);
     }
     loadRuntimeSettings();
     registerWebRoutes();
@@ -1499,7 +1682,7 @@ void loop() {
         (lastGpsLog == 0 ||
          millis() - lastGpsLog >= settings.gpsLogIntervalSeconds * 1000UL)) {
         lastGpsLog = millis();
-        appendGpsRecord();
+        if (shouldLogGpsRecord()) appendGpsRecord();
     }
     if (lastWifiScan == 0 ||
         millis() - lastWifiScan >= settings.wifiScanIntervalSeconds * 1000UL) {
