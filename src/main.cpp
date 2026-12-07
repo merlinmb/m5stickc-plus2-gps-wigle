@@ -287,12 +287,14 @@ uint32_t unixTime() {
     return unixTimeFromUtc(utc);
 }
 
-String jsonEscape(const String &value) {
+// RFC 4180: double embedded quotes; drop line breaks.
+String csvEscape(const String &value) {
     String result;
-    result.reserve(value.length() + 8);
+    result.reserve(value.length() + 4);
     for (size_t i = 0; i < value.length(); ++i) {
         const char c = value[i];
-        if (c == '"' || c == '\\') result += '\\';
+        if (c == '"') result += '"';
+        if (c == '\r' || c == '\n') continue;
         result += c;
     }
     return result;
@@ -340,6 +342,15 @@ String isoTime() {
     if (!readUtcTime(utc)) return String(millis());
     char buffer[32];
     strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return String(buffer);
+}
+
+// WiGLE CSV FirstSeen: "YYYY-MM-DD hh:mm:ss", UTC.
+String wigleTime() {
+    struct tm utc;
+    if (!readUtcTime(utc)) return String(millis());
+    char buffer[20];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &utc);
     return String(buffer);
 }
 
@@ -493,7 +504,7 @@ void appendGpsRecord() {
 }
 
 void writeWigleHeader(File &file) {
-    file.println("WigleWifi-1.6,appRelease=GPS-Wigle-M5,model=M5StickC Plus2,release=1.0,device=ESP32,display=SPI TFT,board=M5StickC Plus2,brand=M5Stack");
+    file.println("WigleWifi-1.6,appRelease=GPS-Wigle-M5,model=M5StickC Plus2,release=1.0,device=ESP32,display=SPI TFT,board=M5StickC Plus2,brand=M5Stack,star=Sol,body=3,subBody=0");
     file.println("MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type");
 }
 
@@ -550,6 +561,7 @@ void appendWifiRecords(int count) {
     File server = openServerWifiLog();
 
     const String timestamp = isoTime();
+    const String wigleTimestamp = wigleTime();
     const uint32_t tst = unixTime();
     const double alt = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
     const double acc = gps.hdop.isValid() ? gps.hdop.hdop() : 0.0;
@@ -568,8 +580,8 @@ void appendWifiRecords(int count) {
             const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
             const int written = file.printf(
                 "%s,\"%s\",[%s],%s,%d,%d,%ld,%.6f,%.6f,%.2f,%.2f,,,WIFI\n",
-                mac.c_str(), jsonEscape(ssid).c_str(),
-                authMode(WiFi.encryptionType(i)).c_str(), timestamp.c_str(),
+                mac.c_str(), csvEscape(ssid).c_str(),
+                authMode(WiFi.encryptionType(i)).c_str(), wigleTimestamp.c_str(),
                 channel, frequency, (long)WiFi.RSSI(i), gps.location.lat(),
                 gps.location.lng(), alt, acc);
             if (written <= 0) {
