@@ -41,8 +41,7 @@ constexpr size_t kUploadBatchRecords = 100;
 constexpr size_t kUploadBatchBytes = 24 * 1024;
 // Stop logging when less than this much LittleFS space remains.
 constexpr size_t kMinFreeStorageBytes = 32 * 1024;
-constexpr double kMinGpsMovementMeters = 15.0;
-constexpr double kMinGpsMovementSpeedKmph = 5.0;
+constexpr double kMinGpsMovementMeters = 50.0;
 constexpr char kWigleHost[] = "api.wigle.net";
 constexpr char kWigleUploadPath[] = "/api/v2/file/upload";
 constexpr char kLegacyGpsApiUrl[] = "https://gps.mgbeets.com";
@@ -461,10 +460,7 @@ bool shouldLogGpsRecord() {
         return false;
     const double distanceMeters = TinyGPSPlus::distanceBetween(
         lastGpsLogLatitude, lastGpsLogLongitude, latitude, longitude);
-    const bool speedAboveThreshold = gps.speed.isValid() &&
-        gps.speed.age() < 10000 &&
-        gps.speed.kmph() > kMinGpsMovementSpeedKmph;
-    return distanceMeters > kMinGpsMovementMeters || speedAboveThreshold;
+    return distanceMeters >= kMinGpsMovementMeters;
 }
 
 void appendGpsRecord() {
