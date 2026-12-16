@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <vector>
 #include "config.h"
+#include "FindMyBeacon.h"
 
 #ifndef OTA_PASSWORD
 #define OTA_PASSWORD ""
@@ -1621,6 +1622,7 @@ void setup() {
     screenAwakeSince = now;
     updateGpsIdleTimer(now);
     updateDisplay();
+    findMyBeaconBegin();
 }
 
 void loop() {
@@ -1629,6 +1631,7 @@ void loop() {
     syncClockFromGps();
     processNtpTimeSync();
     mqttUpdate();
+    findMyBeaconLoop();
 
     const bool buttonAPressed = M5.BtnA.wasPressed();
     const bool buttonBPressed = M5.BtnB.wasPressed();

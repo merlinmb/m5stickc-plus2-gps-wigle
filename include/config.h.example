@@ -45,3 +45,9 @@
 #define MQTT_PASSWORD ""
 // Set to empty string to disable MQTT
 #define MQTT_DEVICE_NAME "esp32_gps_wiggle"
+
+// Find My beacon for the self-hosted macless-haystack server. Paste the
+// "Advertisement key" (base64) lines from generate_keys.py's PREFIX.keys file
+// and import PREFIX_devices.json into the haystack web app. Several keys are
+// rotated every 30 minutes. Leave the list as { "" } to turn the beacon off.
+#define FINDMY_ADVERTISEMENT_KEYS { "" }
