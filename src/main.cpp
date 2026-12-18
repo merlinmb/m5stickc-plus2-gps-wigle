@@ -45,6 +45,11 @@ constexpr size_t kMinFreeStorageBytes = 32 * 1024;
 constexpr double kMinGpsMovementMeters = 50.0;
 constexpr char kWigleHost[] = "api.wigle.net";
 constexpr char kWigleUploadPath[] = "/api/v2/file/upload";
+// WiGLE queues every file as a job, so send at most one per hour.
+constexpr uint32_t kWigleUploadIntervalMs = 60UL * 60UL * 1000UL;
+// Uploaded BSSIDs stay remembered so a parked device does not resend its
+// neighbours; past this count they are dropped after an upload to bound RAM.
+constexpr size_t kMaxRememberedBssids = 4000;
 constexpr char kLegacyGpsApiUrl[] = "https://gps.mgbeets.com";
 constexpr char kGpsApiUrl[] = "https://gps.mgbeets.com/ingest/gps";
 constexpr char kGpsBearerMigrationKey[] = "gps_bearer_v1";
@@ -109,7 +114,7 @@ struct ScannedAccessPoint {
 
 RuntimeSettings settings;
 std::vector<ScannedAccessPoint> latestAccessPoints;
-// Sorted BSSIDs already in the pending WiGLE CSV and server AP log.
+// Sorted BSSIDs already logged for WiGLE and in the pending server AP log.
 std::vector<uint64_t> wigleBssids;
 std::vector<uint64_t> serverBssids;
 Preferences preferences;
@@ -130,6 +135,7 @@ uint32_t lastGpsLog = 0;
 uint32_t lastGpsClockSyncMs = 0;
 uint32_t lastWifiScan = 0;
 uint32_t lastUploadAttempt = 0;
+uint32_t lastWigleUpload = 0;  // 0 = none since boot
 uint32_t gpsRecords = 0;
 uint32_t wifiRecords = 0;
 double lastGpsLogLatitude = 0.0;
@@ -549,12 +555,7 @@ void appendWifiRecords(int count) {
         lastStatus = "Storage full; APs skipped";
         return;
     }
-    File file = LittleFS.open(kWiglePath, FILE_APPEND);
-    if (!file) {
-        lastStatus = "Wigle file open failed";
-        return;
-    }
-    if (file.size() == 0) writeWigleHeader(file);
+    File file;
     File server = openServerWifiLog();
 
     const String timestamp = isoTime();
@@ -573,6 +574,15 @@ void appendWifiRecords(int count) {
         const uint64_t key = bssidKey(bssid);
         const String mac = WiFi.BSSIDstr(i);
         if (!bssidSeen(wigleBssids, key)) {
+            // Open only for a new AP so no header-only file is created.
+            if (!file) {
+                file = LittleFS.open(kWiglePath, FILE_APPEND);
+                if (!file) {
+                    lastStatus = "Wigle file open failed";
+                    return;
+                }
+                if (file.size() == 0) writeWigleHeader(file);
+            }
             const int channel = WiFi.channel(i);
             const int frequency = channel == 14 ? 2484 : 2407 + channel * 5;
             const int written = file.printf(
@@ -597,7 +607,7 @@ void appendWifiRecords(int count) {
             }
         }
     }
-    file.close();
+    if (file) file.close();
     if (server) server.close();
     if (wifiRecords != recordsBefore || serverAdded > 0) {
         lastWifiRecordMs = millis();
@@ -704,6 +714,10 @@ bool connectHome() {
 
 bool uploadWigle() {
     if (settings.wigleToken.length() == 0 || !LittleFS.exists(kWiglePath)) return true;
+    if (lastWigleUpload != 0 && millis() - lastWigleUpload < kWigleUploadIntervalMs) {
+        Serial.println("WiGLE upload deferred: last one was under an hour ago");
+        return true;
+    }
     File file = LittleFS.open(kWiglePath, FILE_READ);
     if (!file) return false;
 
@@ -717,6 +731,8 @@ bool uploadWigle() {
         file.close();
         return false;
     }
+    // Counts even if the response is lost: WiGLE may already have the file.
+    lastWigleUpload = millis();
     const String boundary = String("GPSM5") + String(esp_random(), HEX);
     const String prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"wardrive.csv\"\r\nContent-Type: text/csv\r\n\r\n";
     const String suffix = "\r\n--" + boundary + "--\r\n";
@@ -741,7 +757,7 @@ bool uploadWigle() {
         Serial.println("WiGLE upload succeeded but wardrive.csv could not be removed");
         return false;
     }
-    wigleBssids.clear();
+    if (wigleBssids.size() > kMaxRememberedBssids) wigleBssids.clear();
     Serial.println("WiGLE upload succeeded; wardrive.csv removed");
     return true;
 }
@@ -1673,6 +1689,7 @@ void loop() {
                         break;
                     case 3:
                         lastUploadAttempt = 0;
+                        lastWigleUpload = 0;
                         lastStatus = "Upload requested";
                         menuOpen = false;
                         break;
