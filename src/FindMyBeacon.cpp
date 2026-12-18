@@ -36,10 +36,12 @@ constexpr uint32_t kKeyRotationMs = 30UL * 60UL * 1000UL;
 // passing iPhones to pick up, sparse enough not to disturb Wi-Fi scans.
 constexpr uint16_t kAdvIntervalUnits = 1600;
 constexpr uint32_t kCommandTimeoutMs = 500;
+constexpr uint32_t kStatusLogMs = 10UL * 1000UL;
 
 constexpr uint16_t kOpReset = 0x0C03;
 constexpr uint16_t kOpLeSetRandomAddress = 0x2005;
 constexpr uint16_t kOpLeSetAdvParams = 0x2006;
+constexpr uint16_t kOpLeReadAdvTxPower = 0x2007;
 constexpr uint16_t kOpLeSetAdvData = 0x2008;
 constexpr uint16_t kOpLeSetAdvEnable = 0x200A;
 constexpr uint8_t kEvtCommandComplete = 0x0E;
@@ -52,6 +54,7 @@ uint8_t keys[kKeySlots][kKeyLength];
 size_t keyCount = 0;
 size_t keyIndex = 0;
 uint32_t lastAdvertiseAttemptMs = 0;
+uint32_t lastStatusLogMs = 0;
 bool controllerReady = false;
 bool advertising = false;
 
@@ -196,6 +199,14 @@ bool decodeKey(const char *text, uint8_t *key) {
     return written == kKeyLength;
 }
 
+void logBroadcast(const char *event) {
+    const uint8_t *key = keys[keyIndex];
+    Serial.printf("[%lu s] Find My beacon %s: key %u/%u as %02X:%02X:%02X:%02X:%02X:%02X, every %u ms\n",
+                  (unsigned long)(millis() / 1000), event, (unsigned)(keyIndex + 1),
+                  (unsigned)keyCount, key[0] | 0xC0, key[1], key[2], key[3], key[4], key[5],
+                  (unsigned)(kAdvIntervalUnits * 5 / 8));
+}
+
 // Payload and address layout follow macless-haystack's openhaystack_main.c.
 bool advertiseKey(const uint8_t *key) {
     // Random static address (top two bits set) from the first 6 key bytes;
@@ -233,9 +244,8 @@ bool advertiseKey(const uint8_t *key) {
         return false;
     }
     advertising = true;
-    Serial.printf("Find My beacon advertising key %u/%u as %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  (unsigned)(keyIndex + 1), (unsigned)keyCount, address[5], address[4],
-                  address[3], address[2], address[1], address[0]);
+    lastStatusLogMs = millis();
+    logBroadcast("started broadcasting");
     return true;
 }
 }  // namespace
@@ -282,6 +292,12 @@ void findMyBeaconBegin() {
 }
 
 void findMyBeaconLoop() {
+    // The controller repeats the advertisement on its own and reports no event
+    // per broadcast, so log periodically after checking that it still responds.
+    if (advertising && millis() - lastStatusLogMs >= kStatusLogMs) {
+        lastStatusLogMs = millis();
+        if (sendCommand(kOpLeReadAdvTxPower, nullptr, 0)) logBroadcast("broadcasting");
+    }
     if (!controllerReady || (advertising && keyCount < 2)) return;
     if (millis() - lastAdvertiseAttemptMs < kKeyRotationMs) return;
     lastAdvertiseAttemptMs = millis();
